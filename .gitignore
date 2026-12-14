@@ -1,0 +1,39 @@
+# Environments & Secrets
+.env
+**/.venv/
+__pycache__/
+*.pyc
+
+# Local Runtime Data & Databases
+data/pdfs/*
+data/sqlite/*.db
+!data/pdfs/.gitkeep
+!data/sqlite/.gitkeep
+frontend/node_modules/
+frontend/dist/
+frontend/test-results/
+run-logs/
+data/sqlite/*.db-shm
+data/sqlite/*.db-wal
+
+# Local VS Code setup. Delete .vscode when the project is complete.
+.vscode/
+
+# Local knowledge, evaluation artifacts, traces and credentials
+/data/
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.key
+*.db
+*.db-*
+*.sqlite*
+*.snapshot
+*.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+coverage/
+__pycache__/

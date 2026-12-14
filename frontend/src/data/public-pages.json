@@ -1,0 +1,173 @@
+{
+  "pages": {
+    "home": {
+      "path": "/",
+      "navLabel": "Home",
+      "label": "AU Sahayak",
+      "title": "Savings for what’s next.",
+      "summary": "Compare savings accounts, see what you’ll need, and choose how you want to open an account.",
+      "officialUrl": "https://www.au.bank.in/",
+      "related": [
+        "savings",
+        "fees",
+        "support"
+      ]
+    },
+    "savings": {
+      "path": "/savings",
+      "navLabel": "Savings",
+      "label": "Savings accounts",
+      "title": "Explore AU savings accounts.",
+      "summary": "Compare how AU Digital and AU Value are opened and what balance requirements apply. Visit AU for the full range of savings accounts.",
+      "officialUrl": "https://www.au.bank.in/personal-banking/savings-account",
+      "related": [
+        "digital-savings",
+        "value-savings"
+      ]
+    },
+    "digital-savings": {
+      "path": "/digital-savings",
+      "navLabel": "AU Digital",
+      "label": "AU Digital Savings Account",
+      "title": "AU Digital Savings Account",
+      "summary": "A savings account designed for paperless opening through AU’s Video Banking.",
+      "officialUrl": "https://www.au.bank.in/personal-banking/savings-account/digital-savings-account",
+      "product": "digital-savings",
+      "aliases": [
+        "digital",
+        "digital savings",
+        "digital savings account"
+      ],
+      "highlights": ["Paperless opening through Video Banking", "No minimum monthly balance"],
+      "facts": [
+        {
+          "title": "Opening and documents",
+          "text": "Apply through AU Video Banking. AU lists PAN and Aadhaar as the documents required for this account."
+        },
+        {
+          "title": "Eligibility",
+          "text": "AU lists Indian citizenship, age 18 or older, and the required government-issued KYC documents."
+        },
+        {
+          "title": "Debit card",
+          "text": "AU lists a RuPay Platinum debit card for this account. Card charges are listed separately in the fee schedule."
+        }
+      ],
+      "related": [
+        "value-savings",
+        "fees"
+      ]
+    },
+    "value-savings": {
+      "path": "/value-savings",
+      "navLabel": "AU Value",
+      "label": "AU Value Savings Account",
+      "title": "AU Value Savings Account",
+      "summary": "A savings account with monthly interest payouts and balance or fixed-deposit criteria that depend on the branch category.",
+      "officialUrl": "https://www.au.bank.in/personal-banking/savings-account/savings-account-value",
+      "product": "value-savings",
+      "aliases": [
+        "value",
+        "value savings",
+        "value savings account"
+      ],
+      "highlights": ["Opening through Video Banking or at a branch", "Balance or deposit criteria by branch"],
+      "facts": [
+        {
+          "title": "Account opening",
+          "text": "AU lists Video Banking and branch visits among the opening options. Keep PAN and Aadhaar handy for Video Banking, or check AU’s document list before visiting a branch."
+        },
+        {
+          "title": "Eligibility",
+          "text": "AU lists Indian citizenship and a minimum age of 18."
+        },
+        {
+          "title": "Branch balance or deposit requirement",
+          "text": "The qualifying average monthly balance or fixed deposit depends on whether AU classifies your branch as urban or core. Both sets of thresholds are in the fee section on this page."
+        }
+      ],
+      "related": [
+        "digital-savings",
+        "fees"
+      ]
+    },
+    "fees": {
+      "path": "/fees",
+      "navLabel": "Fees",
+      "label": "Service fees and charges",
+      "title": "Find the right schedule of charges.",
+      "summary": "AU publishes fees by account type and service. Use the official schedule for card, transaction, and other service charges.",
+      "officialUrl": "https://www.au.bank.in/service-fee",
+      "facts": [
+        {
+          "title": "Choose the account type",
+          "text": "Open AU’s schedule, select Savings Account, and choose the exact name of your account."
+        },
+        {
+          "title": "Find the charge",
+          "text": "Look up the service you need, such as a balance shortfall, a cash transaction, or a debit card."
+        },
+        {
+          "title": "Check when it applies",
+          "text": "Read the effective date, how often the fee is charged, and any caps, thresholds, or tax notes."
+        }
+      ],
+      "related": [
+        "digital-savings",
+        "value-savings"
+      ]
+    },
+    "support": {
+      "path": "/support",
+      "navLabel": "Support",
+      "label": "Customer support",
+      "title": "Get help from AU.",
+      "summary": "Use AU’s official contact page for account-specific questions, service requests, and complaints.",
+      "officialUrl": "https://www.au.bank.in/support/contact-us",
+      "facts": [
+        {
+          "title": "Find an answer or contact AU",
+          "text": "AU’s help centre covers accounts, cards, payments, and the AU 0101 app. The same page lists phone, email, video, and WhatsApp options."
+        },
+        {
+          "title": "Visit a branch",
+          "text": "Use AU’s locator to find a branch or ATM near you.",
+          "link": {"label": "Open AU’s branch locator", "url": "https://www.au.bank.in/branch-locator"}
+        },
+        {
+          "title": "Raise a complaint",
+          "text": "AU has an official page for complaints and service requests.",
+          "link": {"label": "Open AU’s complaints page", "url": "https://www.au.bank.in/support/contact-us/raise-complaint"}
+        }
+      ],
+      "related": [
+        "savings",
+        "fees"
+      ]
+    }
+  },
+  "fees": {
+    "digital-savings": {
+      "title": "AU Digital balance fees · Official AU schedule",
+      "variant": "AU Digital Savings Account",
+      "revision": "au-resident-fees-2026-04-05-digital",
+      "verifiedAt": "2026-12-12T00:00:00Z",
+      "effectiveFrom": "2026-04-05",
+      "locator": "Page 2 → AU Digital column → Balance criteria and monthly non-maintenance fee",
+      "sourceUrl": "https://www.au.bank.in/content-fragmnets/pdf/service-fees/savings-account/consolidated-SOC-Resident-Savings-Accounts-EN.pdf#page=2",
+      "text": "AU Digital Savings Account has no minimum monthly balance requirement and no monthly balance shortfall fee. Debit card and other service charges are listed separately in AU’s schedule.",
+      "excerpt": "The AU Digital column lists no minimum balance requirement and no monthly fee for balance non-maintenance."
+    },
+    "value-savings": {
+      "title": "AU Value balance fees · Official AU schedule",
+      "variant": "AU Value Savings Account",
+      "revision": "au-resident-fees-2026-04-05-value",
+      "verifiedAt": "2026-12-12T00:00:00Z",
+      "effectiveFrom": "2026-04-05",
+      "locator": "Page 1 → AU Value column → Balance criteria and monthly non-maintenance fee. General terms on page 4.",
+      "sourceUrl": "https://www.au.bank.in/content-fragmnets/pdf/service-fees/savings-account/consolidated-SOC-Resident-Savings-Accounts-EN.pdf#page=1",
+      "text": "AU Value Savings Account’s monthly balance shortfall fee is 6% of the shortfall, capped at ₹600 per month at urban branches and ₹300 per month at core branches, excluding GST. The qualifying average monthly balance or fixed deposit is ₹10,000 or ₹1,00,000 at urban branches, and ₹5,000 or ₹50,000 at core branches. The fee does not apply once an account becomes dormant or inoperative.",
+      "excerpt": "For AU Value, the schedule shows a 6% monthly shortfall fee, capped at ₹600 in urban branches or ₹300 in core branches. The branch category also determines the qualifying average monthly balance or fixed deposit. Page 4 lists GST and dormant-account terms."
+    }
+  }
+}
