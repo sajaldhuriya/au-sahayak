@@ -45,7 +45,7 @@ def verify(folder):
     return manifest
 
 
-def capture(version, folder):
+def capture(version, folder, snapshot=None):
     from app.config import settings
     if folder.exists():
         raise FileExistsError(folder)
@@ -73,11 +73,17 @@ def capture(version, folder):
                 reader.backup(writer)
             reader.close()
             writer.close()
-        with httpx.Client(base_url="http://127.0.0.1:6333", trust_env=False, timeout=120) as client:
+        with httpx.Client(base_url="http://127.0.0.1:6333", trust_env=False, timeout=900) as client:
             base = "/collections/au_bank_rag"
             info = client.get(base).raise_for_status().json()["result"]
             server = client.get("/").raise_for_status().json()["version"]
-            snap = client.post(base+"/snapshots").raise_for_status().json()["result"]
+            if snapshot:
+                available = client.get(base+"/snapshots").raise_for_status().json()["result"]
+                snap = next((item for item in available if item["name"] == snapshot), None)
+                if not snap:
+                    raise ValueError("Requested snapshot is not ready or does not exist")
+            else:
+                snap = client.post(base+"/snapshots").raise_for_status().json()["result"]
             path = knowledge / "au_bank_rag.snapshot"
             with client.stream("GET", base+"/snapshots/"+snap["name"]) as response:
                 response.raise_for_status()
@@ -110,9 +116,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("create", "verify"))
     parser.add_argument("version")
+    parser.add_argument("--resume-snapshot", help="Exact Qdrant snapshot name from an interrupted run")
     args = parser.parse_args()
     folder = BASE / identifier.validate_python(args.version)
     if args.action == "create":
-        capture(args.version, folder)
+        capture(args.version, folder, args.resume_snapshot)
     print(verify(folder))
 
