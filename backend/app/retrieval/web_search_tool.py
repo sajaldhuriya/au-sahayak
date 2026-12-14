@@ -8,6 +8,7 @@ import httpx
 from pydantic import BaseModel
 
 from app.config import settings
+from app.observability import capture, event, span, usage
 
 logger = logging.getLogger(__name__)
 AU_BANK_DOMAINS = ("au.bank.in", "aubank.in")
@@ -133,13 +134,22 @@ class AUBankWebFallback:
         }
         hits = []
         try:
-            response = httpx.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {settings.GROQ_API_KEY}"},
-                json=payload, timeout=httpx.Timeout(25, connect=6), follow_redirects=False,
-            )
-            response.raise_for_status()
-            message = response.json()["choices"][0]["message"]
+            with span("llm.browser", model=settings.WEB_SEARCH_MODEL_NAME, provider="groq"):
+                capture("web.query", query=query)
+                data = {}
+                try:
+                    response = httpx.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {settings.GROQ_API_KEY}"},
+                        json=payload, timeout=httpx.Timeout(25, connect=6), follow_redirects=False,
+                    )
+                    event("web.http", status_code=response.status_code)
+                    response.raise_for_status()
+                    data = response.json()
+                    message = data["choices"][0]["message"]
+                    event("web.tools", tool_calls=len(message.get("executed_tools") or []))
+                finally:
+                    usage(settings.WEB_SEARCH_MODEL_NAME, data.get("usage") if isinstance(data, dict) else None)
             for tool in message.get("executed_tools") or []:
                 if tool.get("name") != "browser.open":
                     continue
@@ -185,8 +195,10 @@ class AUBankWebFallback:
             return []
         hits = self._browser_pages(query)
         if hits:
+            event("web.provider", "hit", provider="groq_browser", count=len(hits))
             logger.info("AU web evidence from %s", "groq_browser")
             return hits
+        event("web.provider", "miss" if settings.GROQ_API_KEY else "skipped", provider="groq_browser")
         if DDGS is not None:
             try:
                 engine = DDGS(timeout=4)
@@ -194,9 +206,11 @@ class AUBankWebFallback:
                 with httpx.Client(timeout=3.0, follow_redirects=False) as client:
                     for backend in ("startpage", "duckduckgo"):
                         try:
-                            candidates = engine.text(f"site:au.bank.in {query}", max_results=self.max_results,
-                                                     backend=backend)
+                            with span("web.search", provider=backend):
+                                candidates = engine.text(f"site:au.bank.in {query}", max_results=self.max_results,
+                                                         backend=backend)
                         except Exception as exc:
+                            event("web.provider", "failed", provider=backend, error=type(exc).__name__)
                             logger.info("Search provider %s unavailable (%s).", backend, type(exc).__name__)
                             continue
                         for item in candidates or []:
@@ -214,6 +228,7 @@ class AUBankWebFallback:
                                 hits.append(WebSearchHit(title=item.get("title") or "AU Bank",
                                                          url=page[0], snippet=page[1]))
                         if hits:
+                            event("web.provider", "hit", provider=backend, count=len(hits))
                             logger.info("AU web evidence from %s", backend)
                             return hits[:self.max_results]
                         if len(seen) >= 3:

@@ -3,6 +3,7 @@ from fastembed import SparseTextEmbedding, TextEmbedding
 from qdrant_client import QdrantClient, models
 
 from app.config import settings
+from app.observability import diagnostic_search, event, measured
 from app.schemas import RetrievedChild
 
 
@@ -57,6 +58,7 @@ class HybridSearcher:
             limit=limit,
             with_payload=True,
         )
+        diagnostic_search(self.client, self.collection_name, dense_vec, sparse_vec, qdrant_filter, prefetch_limit)
         return response.points
 
     @staticmethod
@@ -71,7 +73,7 @@ class HybridSearcher:
         category: Optional[str] = None,
         top_k: int = settings.RRF_TOP_K,
     ) -> List[RetrievedChild]:
-        dense_vec, sparse_vec = self._encode_query(query)
+        dense_vec, sparse_vec = measured("query_embedding", self._encode_query, query)
         merged: Dict[str, RetrievedChild] = {}
 
         # 1. Page-aware pass if user is viewing a specific AU Bank page
@@ -158,5 +160,6 @@ class HybridSearcher:
                     is_page_match=is_same_page,
                 )
 
+        event("fusion", count=len(merged), boost=settings.PAGE_BOOST_MULTIPLIER, page_match=bool(current_url))
         ranked = sorted(merged.values(), key=lambda c: c.rrf_score, reverse=True)
         return ranked[:top_k]

@@ -494,6 +494,7 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
         try:
             cached = state.semantic_cache.lookup(query, cache_url, scope=scope, revision=revision)
         except (ValueError, sqlite3.Error):
+            event("cache.lookup", "failed")
             logger.warning("Chat cache lookup failed")
     citations = official_citations([CitationItem.model_validate(item) for item in cached.citations]) if cached else []
     cache_hit = False
@@ -543,6 +544,7 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
                     cache_url, scope=scope, revision=revision,
                 )
             except (ValueError, sqlite3.Error):
+                event("cache.store", "failed")
                 logger.warning("Chat cache write failed")
 
     latency = (time.perf_counter() - started) * 1000

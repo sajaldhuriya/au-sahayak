@@ -1,6 +1,8 @@
-"""Local, opt-in per-turn diagnostics. Never serialize graph state or exception messages."""
+"""Local turn tracing. Synthetic capture is available only to trusted Python runners."""
+import json
 import logging
 import os
+import re
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -8,10 +10,33 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
+_active = ContextVar("au_trace", default=None)
+_parent = ContextVar("au_span", default=None)
+_write_lock = threading.Lock()
+# USD per million input, cached input and output tokens. Tool charges excluded.
+RATES = {"openai/gpt-oss-120b": (0.33, 0.17, 0.71), "openai/gpt-oss-20b": (0.17, 0.09, 0.36)}
+_META = set(("error intent rewritten clarification model provider source digest chars number numbers "
+             "rank point parent fusion rerank score page threshold count cache_used citations reason "
+             "input_tokens output_tokens cached_tokens estimated_usd prompt_version scope boost "
+             "status_code tool_calls original_chars removed_chars page_match selected revision "
+             "sensitive split kind retry_count").split())
+_TOKEN = re.compile(r"^[\w.,:/+-]{1,160}$")
+_PRIVATE = re.compile(
+    r"(?i)\b(?:otp|cvv|m?pin|password|passcode|secret|api[_ -]?key|bearer)\b[\s:=]+(?:is\s+)?[^\s,;]+"
+    r"|[\w.+-]+@[\w.-]+|(?:\d[ -]?){10,}|(?:gsk_|sk-|ghp_|github_pat_)[\w-]+"
+    r"|\b[a-z]{5}\d{4}[a-z]\b"
+)
+
+
+def fingerprint(value):
+    return sha256(value.encode()).hexdigest()[:16]
 
 
 class Event(BaseModel):
@@ -20,84 +45,221 @@ class Event(BaseModel):
     duration_ms: float | None = Field(default=None, ge=0)
     outcome: str = "complete"
     details: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
+    span_id: str | None = None
+    parent_span_id: str | None = None
 
 
 class TurnTrace(BaseModel):
+    schema_version: int = 2
+    trace_id: str = Field(default_factory=lambda: uuid4().hex)
     turn_id: str
+    case_id: str | None = None
+    mode: str = "development"
     started: datetime
     events: list[Event] = Field(default_factory=list)
 
 
-_active = ContextVar("active_trace", default=None)
-_write_lock = threading.Lock()
-logger = logging.getLogger(__name__)
+def synthetic():
+    ctx = _active.get()
+    return bool(ctx and ctx[0].mode == "evaluation" and ctx[0].case_id)
 
 
-def event(stage, outcome="complete", duration_ms=None, **details):
+def _safe(value):
+    if not isinstance(value, str):
+        return value
+    return value if _TOKEN.fullmatch(value) and not _PRIVATE.search(value) else "[redacted]"
+
+
+def event(stage, outcome="complete", duration_ms=None, *, _span=None, _parent_id=None,
+          _content=None, **details):
     active = _active.get()
     if active is None:
         return
     trace, start = active
     try:
-        trace.events.append(Event(stage=stage, offset_ms=round((perf_counter()-start)*1000, 2),
-                                  duration_ms=duration_ms, outcome=outcome, details=details))
+        fields = {}
+        for key, value in details.items():
+            if key not in _META:
+                continue
+            if key in ("point", "parent") and isinstance(value, str):
+                try:
+                    value = str(UUID(value))
+                except ValueError:
+                    value = fingerprint(value)
+            else:
+                value = _safe(value)
+            fields[key] = value
+        if synthetic() and _content:
+            for key, value in _content.items():
+                if isinstance(value, str) and value:
+                    for secret in (settings.GROQ_API_KEY, settings.QDRANT_API_KEY):
+                        if secret:
+                            value = value.replace(secret, "[redacted]")
+                    fields[key] = _PRIVATE.sub("[redacted]", value)[:24000]
+        trace.events.append(Event(stage=_safe(stage), offset_ms=round((perf_counter()-start)*1000, 3),
+                                  duration_ms=duration_ms, outcome=_safe(outcome), details=fields,
+                                  span_id=_span, parent_span_id=_parent_id if _span else _parent.get()))
     except Exception:
         logger.warning("Diagnostic event omitted")
 
 
-@contextmanager
-def turn_trace(turn_id):
-    if os.getenv("AU_TRACE") != "1":
-        yield
+def capture(stage, **content):
+    if synthetic():
+        event(stage, _content=content)
+
+
+def _export(trace):
+    if os.getenv("AU_TRACE_EXPORT") not in ("otel", "logfire"):
         return
-    trace = TurnTrace(turn_id=turn_id, started=datetime.now(timezone.utc))
-    token = _active.set((trace, perf_counter()))
     try:
-        yield
-    except Exception as exc:
-        event("turn", "failed", error=type(exc).__name__)
-        raise
+        from app.trace_export import export
+        export(trace)
+    except Exception:
+        logger.warning("Optional telemetry export unavailable")
+
+
+@contextmanager
+def turn_trace(turn_id, *, synthetic_case=None, folder=None):
+    mode = os.getenv("AU_TRACE_MODE", "development" if os.getenv("AU_TRACE") == "1" else "off")
+    if mode not in ("production", "development", "evaluation"):
+        yield None
+        return
+    if mode == "evaluation" and not synthetic_case:
+        mode = "development"
+    trace = TurnTrace(turn_id=_safe(turn_id), started=datetime.now(timezone.utc), mode=mode,
+                      case_id=_safe(synthetic_case) if mode == "evaluation" else None)
+    token = _active.set((trace, perf_counter()))
+    root = _parent.set(None)
+    try:
+        with span("turn"):
+            yield trace
     finally:
         _active.reset(token)
+        _parent.reset(root)
         try:
-            folder = settings.PROJECT_ROOT / "run-logs" / "traces"
+            folder = Path(folder) if folder else settings.PROJECT_ROOT / "run-logs" / "traces"
             folder.mkdir(parents=True, exist_ok=True)
             with _write_lock, (folder / f"{trace.started.date()}.jsonl").open("a", encoding="utf-8") as out:
                 out.write(trace.model_dump_json(exclude_none=True) + "\n")
         except Exception:
             logger.warning("Could not persist local diagnostics")
+        _export(trace)
+
+
+@contextmanager
+def span(stage, **details):
+    if not _active.get():
+        yield
+        return
+    start = perf_counter()
+    parent = _parent.get()
+    current = uuid4().hex[:16]
+    token = _parent.set(current)
+    outcome = "complete"
+    try:
+        yield
+    except BaseException as exc:
+        outcome = "failed"
+        details["error"] = type(exc).__name__
+        raise
+    finally:
+        _parent.reset(token)
+        event(stage, outcome, round((perf_counter()-start)*1000, 3), _span=current,
+              _parent_id=parent, **details)
 
 
 def measured(stage, fn, *args, **details):
-    if _active.get() is None:
+    with span(stage, **details):
         return fn(*args)
-    start = perf_counter()
+
+
+def usage(model, data):
+    if not _active.get():
+        return
     try:
-        result = fn(*args)
-    except Exception as exc:
-        event(stage, "failed", round((perf_counter()-start)*1000, 2), error=type(exc).__name__, **details)
-        raise
-    event(stage, duration_ms=round((perf_counter()-start)*1000, 2), **details)
-    return result
+        data = data or {}
+        inp = data.get("input_tokens", data.get("prompt_tokens"))
+        out = data.get("output_tokens", data.get("completion_tokens"))
+        cached = ((data.get("input_token_details") or {}).get("cache_read")
+                  or (data.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+        if not all(type(x) is int and x >= 0 for x in (inp, out, cached)) or cached > inp:
+            raise ValueError()
+        price = None
+        if model in RATES:
+            a, b, c = RATES[model]
+            price = round(((inp-cached)*a + cached*b + out*c)/1_000_000, 10)
+        event("usage", model=model, input_tokens=inp, output_tokens=out,
+              cached_tokens=cached, estimated_usd=price)
+    except Exception:
+        event("usage", "unknown", model=model)
 
 
 def model_call(role, runnable, messages):
-    return measured("llm." + role, runnable.invoke, messages, model=settings.LLM_MODEL_NAME)
+    if not _active.get():
+        return runnable.invoke(messages)
+    from langchain_core.callbacks import BaseCallbackHandler
+    from langchain_core.runnables import Runnable
+
+    class Meter(BaseCallbackHandler):
+        run_inline = True
+        tokens = None
+
+        def on_llm_end(self, response, **kwargs):
+            msg = response.generations[0][0].message
+            self.tokens = getattr(msg, "usage_metadata", None) or msg.response_metadata.get("token_usage")
+
+    meter = Meter()
+    model = settings.LLM_MODEL_NAME
+    with span("llm." + role, model=model, provider="groq",
+              prompt_version=fingerprint(messages[0][1])):
+        capture("llm.input", system=messages[0][1], user=messages[-1][1])
+        try:
+            if isinstance(runnable, Runnable):
+                result = runnable.invoke(messages, config={"callbacks": [meter]})
+            else:
+                result = runnable.invoke(messages)
+        finally:
+            usage(model, meter.tokens)
+        if synthetic():
+            try:
+                output = result.model_dump() if isinstance(result, BaseModel) else result
+                if isinstance(output, dict):
+                    output = {k: v for k, v in output.items() if k in (
+                        "answer", "intent", "clarification", "search_query", "conversation_kind", "source_numbers")}
+                capture("llm.output", result=getattr(result, "content", None) or json.dumps(output, ensure_ascii=False))
+            except Exception:
+                event("llm.output", "unavailable")
+        return result
 
 
 def ranked(stage, rows):
-    if _active.get() is None:
+    if not _active.get():
         return
     for rank, row in enumerate(rows, 1):
         event(stage, rank=rank, point=getattr(row, "point_id", None), parent=row.parent_id,
               fusion=getattr(row, "rrf_score", None), rerank=getattr(row, "rerank_score", None),
-              score=getattr(row, "score", None), page=row.is_page_match)
+              score=getattr(row, "score", None), page=row.is_page_match,
+              _content={"passage": getattr(row, "text", None), "url": getattr(row, "url", None)})
 
 
 def evidence(sources):
-    if _active.get() is None:
+    if not _active.get():
         return
     for number, (item, content) in enumerate(sources, 1):
         event("writer.source", number=number, chars=len(content),
-              source=sha256(item.url.encode()).hexdigest()[:16],
-              digest=sha256(content.encode()).hexdigest()[:16])
+              source=fingerprint(item.url), digest=fingerprint(content),
+              _content={"url": item.url, "passage": content})
+
+
+def diagnostic_search(client, collection, dense, sparse, filters, limit):
+    if not synthetic():
+        return
+    for name, vector in (("dense", dense), ("sparse", sparse)):
+        try:
+            with span("diagnostic." + name, scope="filtered" if filters else "global"):
+                points = client.query_points(collection_name=collection, query=vector, using=name,
+                                             query_filter=filters, limit=limit, with_payload=False).points
+                for i, point in enumerate(points, 1):
+                    event(name, rank=i, point=str(point.id), score=point.score)
+        except Exception:
+            logger.warning("Diagnostic search failed")

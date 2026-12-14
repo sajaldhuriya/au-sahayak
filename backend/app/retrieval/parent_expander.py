@@ -6,7 +6,7 @@ from time import perf_counter
 from typing import Dict, List, Optional
 
 from app.config import settings
-from app.observability import event, ranked
+from app.observability import event, ranked, measured
 from app.retrieval.qdrant_hybrid import HybridSearcher
 from app.retrieval.reranker import CrossEncoderReranker
 from app.schemas import HydratedParent, RetrievalResponse, RetrievedChild, RetrievalTimings
@@ -164,11 +164,11 @@ class AUBankRetriever:
         )
         searched = perf_counter()
         ranked("hybrid", children)
-        reranked = self.reranker.rerank(query=query, candidates=children)
+        reranked = measured("rerank", self.reranker.rerank, query, children)
         reranked_at = perf_counter()
         event("reranker", "active" if self.reranker.enabled and children else "skipped")
         ranked("reranked", reranked)
-        parents = self.expander.hydrate(ranked_children=reranked, top_n=top_n)
+        parents = measured("hydrate", self.expander.hydrate, reranked, top_n)
         # Exact account labels in official PDF tables complement semantic retrieval of individual rows.
         schedule = self.expander.matching_schedule_columns(query)
         overview_query = f"{original_query} {query}" if original_query and original_query != query else query

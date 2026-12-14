@@ -5,7 +5,7 @@ from langgraph.graph import END, StateGraph
 from app.graph.nodes import GraphNodes
 from app.graph.state import AgentState
 from app.graph.trace import TraceStep
-from app.observability import event, measured
+from app.observability import capture, event, measured
 from app.graph.updates import AnswerUpdate, EscalationUpdate, GuardUpdate, IntentUpdate, RetrievalUpdate
 from app.retrieval.parent_expander import AUBankRetriever
 from app.retrieval.web_search_tool import AUBankWebFallback
@@ -98,6 +98,9 @@ class AUSahayakWorkflow:
         return invoke
 
     def invoke(self, state: AgentState) -> AgentState:
+        capture("request", question=state.user_query)
         raw_result = self.app.invoke(state)
-        return AgentState.model_validate(raw_result)
+        final = AgentState.model_validate(raw_result)
+        capture("final", answer=final.answer, citations=" ".join(c.url for c in final.citations))
+        return final
         

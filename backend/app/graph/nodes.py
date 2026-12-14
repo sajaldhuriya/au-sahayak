@@ -10,7 +10,7 @@ from langchain_core.exceptions import OutputParserException
 from pydantic import ValidationError
 
 from app.config import settings
-from app.observability import event, evidence, model_call
+from app.observability import capture, event, evidence, model_call, ranked, span
 from app.graph.conversation import RESPONSES, conversation_kind
 from app.graph.state import AgentState, CitationItem, IntentType
 from app.graph.trace import TraceStep
@@ -230,6 +230,7 @@ class GraphNodes:
             logger.warning("Groq intent classification unavailable (%s).", type(exc).__name__)
             return self.local_route(state)
         except (OutputParserException, ValidationError):
+            event("classifier", "invalid_output")
             logger.warning("Groq intent classification returned invalid structured output.")
             return self.local_route(state)
 
@@ -293,6 +294,7 @@ class GraphNodes:
     def cached_answer_node(state: AgentState) -> dict:
         urls = [citation.url for citation in state.cached_citations]
         urls.extend(doc["url"] for citation in state.cached_citations for doc in citation.documents)
+        event("cache.use", "hit", citations=len(state.cached_citations))
         return {"answer": validate_output_answer(state.cached_answer, [], [], citation_urls=urls),
                 "citations": state.cached_citations}
 
@@ -328,6 +330,7 @@ class GraphNodes:
             elif state.product_context and PAGE_REFERENCE.search(search_query) and not NAMED_PRODUCT.search(search_query):
                 search_query = f"{state.product_context} | {search_query}"
 
+        capture("query", original=state.sanitized_query, rewritten_query=search_query)
         retrieval_res = self.retriever.retrieve(
             query=search_query,
             original_query=state.sanitized_query,
@@ -335,7 +338,11 @@ class GraphNodes:
             category=state.category,
             top_n=getattr(settings, "FINAL_PARENT_TOP_N", 5),
         )
-        parents = sanitize_retrieved_parents(retrieval_res.results, search_query)
+        with span("sanitize"):
+            parents = sanitize_retrieved_parents(retrieval_res.results, search_query)
+        for before, after in zip(retrieval_res.results, parents):
+            event("context", parent=before.parent_id, original_chars=len(before.full_text),
+                  chars=len(after.full_text), _content={"before": before.full_text, "after": after.full_text})
         trace = list(state.trace)
         if (timings := retrieval_res.timings) is not None:
             trace.extend((
@@ -358,6 +365,7 @@ class GraphNodes:
             if page_parent and parents[0].score - page_parent.score <= 1.0:
                 parents = [page_parent, *(parent for parent in parents if parent is not page_parent)]
 
+        ranked("selected", parents)
         return {
             "retrieved_parents": parents,
             "web_hits": [],
@@ -413,6 +421,7 @@ class GraphNodes:
             logger.warning("Groq evidence check unavailable (%s).", type(exc).__name__)
             return None
         except (OutputParserException, ValidationError):
+            event("writer", "invalid_output")
             return None
         if not draft.answer or not draft.source_numbers or any(
             number < 1 or number > len(sources) for number in draft.source_numbers
@@ -425,7 +434,9 @@ class GraphNodes:
             event("writer", "unsupported_number")
             return None
         citations = list({item.url: item for item, _ in selected}.values())
-        answer = validate_output_answer(draft.answer, [], [], citation_urls=[item.url for item in citations])
+        with span("output_validation"):
+            answer = validate_output_answer(draft.answer, [], [], citation_urls=[item.url for item in citations])
+        event("validation", "modified" if answer != draft.answer else "accepted", citations=len(citations))
         return {"answer": answer, "answer_source": "groq", "citations": citations} if answer else None
 
     def grounded_answer_node(self, state: AgentState) -> dict:
