@@ -57,6 +57,7 @@ def test_web_search_uses_documented_client_and_only_bank_results(monkeypatch):
                               text="<main><p>Official AU savings account page.</p></main>")
 
     client_type = httpx.Client
+    monkeypatch.setattr(web_search_tool.settings, "GROQ_API_KEY", None)
     monkeypatch.setattr(web_search_tool, "DDGS", SearchProvider)
     monkeypatch.setattr(web_search_tool.httpx, "Client",
                         lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs))

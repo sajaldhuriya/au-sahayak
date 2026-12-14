@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     # LLM & Diagnostic Escalation Gate
     GROQ_API_KEY: Optional[str] = None
     LLM_MODEL_NAME: str = "openai/gpt-oss-120b"
+    WEB_SEARCH_MODEL_NAME: str = "openai/gpt-oss-20b"
     RETRIEVAL_CONFIDENCE_THRESHOLD: float = 0.25
     MIN_DIAGNOSTIC_TURNS: int = 2
 
