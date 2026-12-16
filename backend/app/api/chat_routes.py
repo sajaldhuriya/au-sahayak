@@ -41,7 +41,7 @@ PREFIX = "/v1/chat/sessions"
 COOKIE = "au_widget"
 SUPPORT_URL = "https://www.au.bank.in/support/contact-us"
 FEES_URL = "https://www.au.bank.in/service-fee"
-POLICY_VERSION = "public-faq-v11-safety-" + PROMPT_VERSION
+POLICY_VERSION = "public-faq-v12-safety-" + PROMPT_VERSION
 SUPPORT_CHOICES = {
     "en": ("Continue troubleshooting", "Create demo ticket"),
     "hinglish": ("Yahin troubleshoot karein", "Demo ticket banayein"),
@@ -650,7 +650,8 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
     diagnostic_turns = session["diagnostic_turns"]
     checkpoint()
     revision = "urgent" if guard.incident else "policy" if denied else state.semantic_cache.revision()
-    scope = json.dumps([POLICY_VERSION, revision, language, page_key, category or ""], separators=(",", ":"))
+    scope = json.dumps([POLICY_VERSION, revision, language, page_key, category or "",
+                        state.workflow.nodes.provider, state.workflow.nodes._primary_name], separators=(",", ":"))
     product_context = label if page_key != "home" and not dialogue.switched(query, label) else None
     use_context = bool(previous)
     financial = bool(FINANCIAL_QUERY.search(query))
@@ -661,10 +662,10 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
                         dialogue.switched(query, t["content"]) for t in history[-4:] if t["role"] == "user"))):
         history = []
     cacheable = (
-        not getattr(state, "live_trial", False) and
+        settings.ANSWER_CACHE_ENABLED and
         diagnostic_turns == 0 and not pending and not history and not guard.blocked and not guard.pii_redacted
         and not reply_to and not use_context and (has_banking_topic(query) or re.search(r"\bfastag\b", query, re.I))
-        and not financial and not account_specific and not revision.startswith("pending-")
+        and not reserved.support_choice and not financial and not account_specific and not revision.startswith("pending-")
     )
     cache_url = None if page_key == "home" else url
     event("cache.eligibility", "eligible" if cacheable else "skipped")

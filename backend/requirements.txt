@@ -15,3 +15,9 @@ ddgs
 langsmith>=0.1.140
 pytest>=8.3.3
 python-dotenv>=1.0.1
+
+# Observability (external export is opt-in)
+opentelemetry-api>=1.25,<2
+logfire>=3,<5
+opentelemetry-proto>=1.25,<2
+filelock>=3.12,<5

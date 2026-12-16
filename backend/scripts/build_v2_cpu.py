@@ -10,8 +10,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
-BASE = ROOT / "data/evaluation/reports/step_2_live_471_01"
 OUT = ROOT / "data/indexes/v2_cpu"
+BASE = OUT / "build_inputs"
 RAW = OUT / "raw"
 URL = "http://127.0.0.1:6337"
 NAME = "au_bank_rag_v2"
@@ -63,6 +63,21 @@ def run():
     docs = json.loads((BASE / "eligible.json").read_text(encoding="utf8"))
     approved = {d["url"]: d for d in docs}
     require(len(docs) == len(approved) == len({d["sha256"] for d in docs}) == 314, "Unexpected PDF manifest")
+    # Reproduce the original build from immutable inputs, never from the live crawl.
+    baseline = BASE
+    checksums = json.loads((baseline / "checksums.json").read_text(encoding="utf8"))
+    sources = {}
+    for name in ("au_bank_rag_clean.json", "au_sitemap_complete.json"):
+        key = f"knowledge/raw/{name}"
+        src = baseline / name
+        require(digest(src) == checksums[key], f"Archived source mismatch: {name}")
+        target = RAW / name
+        require(not target.exists() or digest(target) == checksums[key],
+                "V2 sources changed. Use dashboard refresh instead of the historical builder.")
+        sources[target] = src
+    selection = RAW / "pdf_selection.json"
+    require(not selection.exists() or json.loads(selection.read_text(encoding="utf8")) == approved,
+            "V2 PDF selection changed. Refusing to overwrite the active snapshot.")
     folder = RAW / "pdf_cache/discovered"
     folder.mkdir(parents=True, exist_ok=True)
     for d in docs:
@@ -71,10 +86,11 @@ def run():
         src = BASE / "snapshots" / name
         require(src.parent == BASE / "snapshots" and digest(src) == d["sha256"], "PDF hash mismatch")
         shutil.copyfile(src, folder / name)
-    html = ROOT / "data/raw/au_bank_rag_clean.json"
-    shutil.copyfile(html, settings.RAW_JSON_PATH)
-    (RAW / "pdf_selection.json").write_text(json.dumps(approved), encoding="utf8")
-    report("extracting", pdfs=len(docs), html_sha256=digest(html))
+    for target, src in sources.items():
+        if not target.exists():
+            shutil.copyfile(src, target)
+    selection.write_text(json.dumps(approved), encoding="utf8")
+    report("extracting", pdfs=len(docs), html_sha256=digest(settings.RAW_JSON_PATH))
     detector = DeltaDetector()
     count, records = detector.load_and_dedup()
     chunker = StructureChunker()

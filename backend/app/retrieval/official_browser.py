@@ -21,8 +21,8 @@ from app.retrieval.web_search_tool import AUBankWebFallback, is_au_bank_url
 
 _slot = BoundedSemaphore(1)
 _script = settings.PROJECT_ROOT / "frontend/scripts/au-public-pages.mjs"
-_sitemap = settings.PROJECT_ROOT / "data/raw/au_sitemap_complete.json"
-_source = _sitemap.with_name("au_bank_rag_clean.json")
+_source = settings.RAW_JSON_PATH
+_sitemap = _source.with_name("au_sitemap_complete.json")
 _stop = set("au bank small finance the what are which how can for with and from does about".split())
 
 

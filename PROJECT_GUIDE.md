@@ -18,8 +18,8 @@ Discovery accepts HTTPS documents on `www.au.bank.in` and strips query strings a
 
 The catalogue contains four decisions. `select` queues a candidate, `hold` flags historical material, `review` marks uncertain or conflicting scope, and `exclude` omits out-of-scope material. The classifier uses URL and label patterns. Pinned entries in `official_source_documents.json` take priority over discovered duplicates.
 
-- **Standalone** — [browser_pdf.py](admin_scraper/browser_pdf.py) stages same-origin downloads through the scraper's Chrome tab. It rejects redirects, stops the batch on HTTP 403 or 429, and keeps cookies inside the browser. Files in `pdf_cache/browser/` are keyed by a hash of their URL and can be reused for 24 hours. The standalone queue can use HTTP for missing or expired copies.
-- **Dashboard** — [refresh.py](backend/app/ingestion/refresh.py) coordinates the active V2 snapshot, currently under `data/indexes/v2_cpu/raw/`. It calls the scraper directly and supplies [browser_reader.py](backend/app/ingestion/browser_reader.py) and [au-pdf-reader.mjs](frontend/scripts/au-pdf-reader.mjs) for browser downloads. The dashboard reports failures and skipped files. Both workflows enforce a 15,000,000-byte download limit.
+- **Standalone** — The scraper writes to `data/staging/raw/` by default. [browser_pdf.py](admin_scraper/browser_pdf.py) stages same-origin downloads through the scraper's Chrome tab. It rejects redirects, stops the batch on HTTP 403 or 429, and keeps cookies inside the browser. Files in `pdf_cache/browser/` are keyed by a hash of their URL and can be reused for 24 hours. The standalone queue can use HTTP for missing or expired copies.
+- **Dashboard** — Web fallback reads page titles from `RAW_JSON_PATH` and URLs from the adjacent sitemap. These guide discovery only. [refresh.py](backend/app/ingestion/refresh.py) coordinates the active V2 snapshot, currently under `data/indexes/v2_cpu/raw/`. It calls the scraper directly and supplies [browser_reader.py](backend/app/ingestion/browser_reader.py) and [au-pdf-reader.mjs](frontend/scripts/au-pdf-reader.mjs) for browser downloads. The dashboard reports failures and skipped files. Both workflows enforce a 15,000,000-byte download limit.
 
 ### 3. Verify the content
 
@@ -45,7 +45,7 @@ A ready status describes extraction quality. Before release, compare editions ac
 | backend/app/cache/ and support/ | Reuse eligible answers and group confirmed demo escalations. |
 | backend/scripts/ | Reproduces the original V2 CPU build from its archived inputs. For normal ingestion, run `python -m app.ingestion.pipeline` from backend with the virtual environment active. |
 | backend/tests/ | Holds the [future GitHub Actions checklist](backend/tests/README.md). |
-| backend/evaluation/ | Holds the [team evaluation plan](backend/evaluation/README.md#v2-team-plan) and previous diagnostic tools. |
+| backend/evaluation/ | Holds the [V2 team plan](backend/evaluation/README.md#v2-team-plan) and future evaluation code. |
 | frontend/src/ | main.tsx routes to the portal or Admin.tsx. The widget handles session state, streamed events and citation details. |
 | frontend/scripts/ | Browser helpers for PDFs, sitemaps and public website fallback. |
 | frontend/tests/browser.mjs | Exercises the running portal. Can trigger provider calls and write local test tickets. |

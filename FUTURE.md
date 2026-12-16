@@ -12,7 +12,7 @@ Updated 16 December 2026. This backlog covers the walkthrough through backend/ap
 
 - [ ] P2 — Finish the guide as each folder is reviewed. Verify the runner from a clean checkout without editor tasks. The empty .github folder and .vscode were removed. Reintroduce shared tooling only for a documented need.
 - [ ] P0 — Before publishing, inspect tracked files for secrets, chat exports, local databases, logs and generated artifacts. Keep sanitized examples and reproducible setup instructions. Preserve evaluation data and V1/V2 isolation. Wait for owner review before pushing.
-- [ ] P2 — Empty Dockerfiles were removed. Choose a deployment target before adding container build files. Verify a fresh environment with backend dependencies and optional observability dependencies separately.
+- [ ] P2 — Empty Dockerfiles were removed. Choose a deployment target before adding container build files. Verify a fresh installation from backend/requirements.txt with tracing disabled and enabled.
 
 ## admin_scraper and the refresh pipeline
 

@@ -20,7 +20,8 @@ class Settings(BaseSettings):
     AU_SCRAPER_PYTHON: Optional[str] = None
 
     # Data & SQLite paths
-    RAW_JSON_PATH: Path = _PROJECT_ROOT / "data" / "raw" / "au_bank_rag_clean.json"
+    # Defaults match the V1 collection. V2 supplies its own paths in the root .env.
+    RAW_JSON_PATH: Path = _PROJECT_ROOT / "data" / "indexes" / "v1" / "raw" / "au_bank_rag_clean.json"
     FALLBACK_JSON_PATH: Path = _PROJECT_ROOT / "data" / "au_bank_rag_clean.json"
     SQLITE_DIR: Path = _PROJECT_ROOT / "data" / "sqlite"
     STATE_DB_PATH: Path = SQLITE_DIR / "ingestion_state.db"
@@ -59,6 +60,8 @@ class Settings(BaseSettings):
     FINAL_PARENT_TOP_N: int = 6
 
     # LLM & Diagnostic Escalation Gate
+    ANSWER_CACHE_ENABLED: bool = True
+    GROQ_FAILOVER_ENABLED: bool = True
     GROQ_API_KEY: Optional[str] = None
     LLM_MODEL_NAME: str = "openai/gpt-oss-120b"
     # Blank disables failover. Both clients use the same Groq credentials.

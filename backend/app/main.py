@@ -48,7 +48,6 @@ def _initialize_services(app: FastAPI, live_client):
     from app.retrieval.official_browser import SitemapRanker
     workflow.nodes.web_fallback.page_selector = workflow.nodes._generate
     workflow.nodes.web_fallback.ranker = SitemapRanker(dense_model)
-    app.state.live_trial = live_client is not None
     semantic_cache = SemanticCache(dense_model=dense_model)
     sessions = SessionStore()
     telemetry = TelemetryStore()
@@ -109,6 +108,9 @@ def health_check(request: Request, response: Response):
         "qdrant_available": qdrant_available,
         "llm_provider": getattr(nodes, "provider", "groq"),
         "llm_configured": bool(getattr(nodes, "llm", None)),
+        "answer_cache_enabled": settings.ANSWER_CACHE_ENABLED,
+        "fallback_configured": bool(nodes._backup),
+        "fallback_provider": "groq" if nodes._backup else None,
         "llm_route": nodes.model_route() if hasattr(nodes, "model_route") else "unknown",
         "web_search_configured": DDGS is not None or bool(getattr(getattr(nodes, "web_fallback", None), "page_selector", None)),
     }

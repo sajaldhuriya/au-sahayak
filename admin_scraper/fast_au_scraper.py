@@ -40,7 +40,7 @@ sys.unraisablehook = _quiet_proactor_pipe_hook
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MANAGED = bool(os.environ.get("AU_REFRESH_DIR"))
 INTERACTIVE = not MANAGED or os.environ.get("AU_REFRESH_INTERACTIVE") == "1"
-DATA_RAW_DIR = Path(os.environ["AU_REFRESH_DIR"]) if MANAGED else PROJECT_ROOT / "data" / "raw"
+DATA_RAW_DIR = Path(os.environ["AU_REFRESH_DIR"]) if MANAGED else PROJECT_ROOT / "data" / "staging" / "raw"
 DATA_RAW_DIR.mkdir(parents=True, exist_ok=True)
 
 BASE_URL = "https://www.au.bank.in"
@@ -583,8 +583,11 @@ async def run_scrape_cycle(force_refresh: bool = False, pdf_sweep: bool = False,
             raise RuntimeError("No pages verified. Check pdf_sweep.json")
         return
     if sitemap_entries:
-        with open(LOCAL_SITEMAP_FALLBACK, "w", encoding="utf-8") as f:
+        # The live web catalogue may be reading this file during a refresh.
+        temporary = LOCAL_SITEMAP_FALLBACK + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as f:
             json.dump([{"url": u, "lastmod": lm} for u, lm in sitemap_entries.items()], f, indent=2)
+        os.replace(temporary, LOCAL_SITEMAP_FALLBACK)
     elif os.path.exists(LOCAL_SITEMAP_FALLBACK):
         with open(LOCAL_SITEMAP_FALLBACK, "r", encoding="utf-8") as f:
             local_sm = json.load(f)

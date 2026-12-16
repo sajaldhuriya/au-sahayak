@@ -5,6 +5,8 @@ import time
 from email.utils import parsedate_to_datetime
 
 import httpx
+from pydantic import ValidationError
+from langchain_core.exceptions import OutputParserException
 from groq import APIConnectionError, APIError
 
 from app.observability import event
@@ -30,7 +32,7 @@ def retry_delay(value: str | None) -> float:
 
 
 class GroqHealth:
-    """One process-local cooldown per model, shared with the browser client."""
+    """Keep provider credentials isolated when a model enters cooldown."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -38,7 +40,7 @@ class GroqHealth:
 
     def ready(self, model: str) -> bool:
         with self._lock:
-            return time.monotonic() >= max(self._until.get(model, 0), self._until.get("*", 0))
+            return time.monotonic() >= self._until.get(model, 0)
 
     def failure(self, model: str, exc: Exception) -> bool:
         response = getattr(exc, "response", None)
@@ -50,9 +52,8 @@ class GroqHealth:
             event("provider.error", "rejected", model=model, status_code=status)
             return False
         wait = retry_delay(response.headers.get("retry-after") if response is not None else None)
-        # An invalid credential affects the entire client. A permission error
-        # can be specific to a single model or browser tool.
-        key = "*" if status == 401 else model
+        # An authentication error must not disable a second provider.
+        key = model
         with self._lock:
             self._until[key] = max(self._until.get(key, 0), time.monotonic() + wait)
         event("provider.cooldown", "paused", model=model, status_code=status, retry_after_s=math.ceil(wait))
@@ -69,8 +70,9 @@ class GroqHealth:
             event("provider.route", "fallback" if index else "primary", model=name, reason=role)
             try:
                 return call(role, runnable, messages, model_name=name)
+            except (ModelUnavailable, ValidationError, OutputParserException) as exc:
+                event("provider.error", "invalid_response", model=name, error=type(exc).__name__)
             except (APIError, httpx.HTTPError, TimeoutError) as exc:
-                if not self.failure(name, exc):
-                    break
+                self.failure(name, exc)
         event("provider.route", "unavailable", reason=role)
         raise ModelUnavailable(role)

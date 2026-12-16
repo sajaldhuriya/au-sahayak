@@ -1,4 +1,4 @@
-"""Temporary DeepSeek adapter. Only the live FastAPI entry point opts in."""
+"""DeepSeek chat adapter with shared connections for structured model calls."""
 import json
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field, replace
@@ -91,7 +91,7 @@ class _Timing:
 
 class LiveSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env", extra="ignore")
-    LIVE_CHAT_PROVIDER: Literal["groq", "deepseek"] = "groq"
+    LIVE_CHAT_PROVIDER: Literal["groq", "deepseek"] = "deepseek"
     DEEPSEEK_API_KEY: SecretStr = SecretStr("")
 
     def client(self):
@@ -99,7 +99,7 @@ class LiveSettings(BaseSettings):
             return None
         if not self.DEEPSEEK_API_KEY.get_secret_value().strip():
             raise RuntimeError("DeepSeek live chat requires DEEPSEEK_API_KEY")
-        return DeepSeekLive(self.DEEPSEEK_API_KEY)
+        return DeepSeekLive(self.DEEPSEEK_API_KEY, allow_fallback=True)
 
 
 @dataclass(frozen=True)
@@ -107,6 +107,7 @@ class DeepSeekLive:
     key: SecretStr
     schema: type[BaseModel] | None = None
     pool: _Pool = field(default_factory=_Pool, repr=False, compare=False)
+    allow_fallback: bool = False  # Standalone evaluation calls stay provider-specific.
     model = "deepseek-flash"
     provider = "deepseek"
 

@@ -1,6 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from app.observability import TurnCancelled, checkpoint
 import logging
 import re
@@ -141,10 +141,16 @@ class GraphNodes:
         self.provider = live_client.provider if live_client else "groq"
         self._primary_name = live_client.model if live_client else settings.LLM_MODEL_NAME
         self._backup_name = "" if live_client else settings.LLM_FALLBACK_MODEL_NAME.strip()
+        self._last_provider = ContextVar("last_provider", default=self.provider)
         self._backup = {}
         self.llm = live_client or self._init_llm()
         if live_client:
             self.web_fallback.use_groq_browser = False
+            if (getattr(live_client, "allow_fallback", False) and settings.GROQ_FAILOVER_ENABLED
+                    and settings.GROQ_API_KEY and settings.LLM_MODEL_NAME.strip()):
+                self._backup_name = settings.LLM_MODEL_NAME.strip()
+                backup = self._make_client(self._backup_name)
+                self._backup = self._bindings(backup, self._backup_name)
         primary = self._bindings(self.llm, self._primary_name)
         self._safety = primary.get("safety")
         self._intent_router = primary.get("classify_rewrite")
@@ -172,9 +178,14 @@ class GraphNodes:
         checkpoint({"safety": "safety", "classify_rewrite": "understanding",
                     "grounded": "drafting", "verify_claims": "verifying",
                     "verify_requests": "verifying"}.get(role))
+        def invoke(role, runnable, messages, *, model_name):
+            response = model_call(role, runnable, messages, model_name=model_name)
+            self._last_provider.set(getattr(runnable, "provider", "groq"))
+            return response
+
         return self.health.invoke(role, messages, (
             (self._primary_name, primary), (self._backup_name, self._backup.get(role)),
-        ), model_call)
+        ), invoke)
 
     def screen_request(self, query, history, parent, category):
         try:
@@ -321,7 +332,7 @@ class GraphNodes:
         elif action == "pause" or decision.intent not in {"banking", "clarification"}:
             action = "new"
         active = state.pending_requests if action != "new" else []
-        route = {"classifier": self.provider, "memory_action": action, "pending_requests": active}
+        route = {"classifier": self._last_provider.get(), "memory_action": action, "pending_requests": active}
         if state.pending_requests:
             route.update(prior_query=active[0] if action == "continue" else None, cached_answer=None)
             event("memory.resolve", action, count=len(active))
@@ -436,7 +447,7 @@ class GraphNodes:
                 f"Language: {state.language}\nIntent: {kind}\nMessage: {state.sanitized_query[:350]}",
             )
         if generated and len(generated) <= 500 and not re.search(r"https?://|www\.", generated, re.I):
-            text, source = validate_output_answer(generated, [], []), self.provider
+            text, source = validate_output_answer(generated, [], []), self._last_provider.get()
         else:
             text, source = fallback, "local_prompt"
         result = {"answer": text, "answer_source": source}
@@ -651,6 +662,7 @@ class GraphNodes:
         except (OutputParserException, ValidationError):
             event("writer", "invalid_output")
             return None
+        writer_provider = self._last_provider.get()
         if not draft.claims:
             event("writer", "insufficient_evidence")
             if gaps is not None:
@@ -762,7 +774,7 @@ class GraphNodes:
             event("validation", "modified")
             return None
         event("validation", "accepted", citations=len(citations))
-        return {"answer": answer, "answer_source": self.provider, "citations": citations}
+        return {"answer": answer, "answer_source": writer_provider, "citations": citations}
 
     def grounded_answer_node(self, state: AgentState) -> dict:
         if state.search_query == "":
@@ -939,7 +951,7 @@ class GraphNodes:
                 "hinglish": "Abhi answer service offline hai, isliye main verify nahi kar sakta. Thodi der baad phir try karein.",
             }
         return {"answer": validate_output_answer(answer, [], []) if answer else fallback.get(state.language, fallback["en"]),
-                "answer_source": self.provider if answer else "no_evidence", "needs_clarification": True,
+                "answer_source": self._last_provider.get() if answer else "no_evidence", "needs_clarification": True,
                 "citations": [], "trace": trace, "used_web_fallback": bool(web_hits)}
 
     def diagnostic_question_node(self, state: AgentState) -> dict:
@@ -966,7 +978,7 @@ class GraphNodes:
             )
             raw_question = self._generate(system_prompt, user_prompt)
 
-        answer_source = self.provider if raw_question is not None else "local_prompt"
+        answer_source = self._last_provider.get() if raw_question is not None else "local_prompt"
         if raw_question is None:
             if offer_choice:
                 raw_question = {
