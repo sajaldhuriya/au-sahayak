@@ -43,8 +43,8 @@ A ready status describes extraction quality. Before release, compare editions ac
 | backend/app/graph/ and guardrails/ | Route each turn, plan evidence searches, verify claims and enforce privacy and consent. |
 | backend/app/ingestion/ and retrieval/ | Build and search dense and sparse vectors, hydrate evidence and fetch public pages when needed. |
 | backend/app/cache/ and support/ | Reuse eligible answers and group confirmed demo escalations. |
-| backend/scripts/ | Provides an ingestion CLI wrapper and a historical V2 CPU build. |
-| backend/tests/ | Exercises API behavior, privacy, retrieval, cache, indexing and support logic. |
+| backend/scripts/ | Reproduces the original V2 CPU build from its archived inputs. For normal ingestion, run `python -m app.ingestion.pipeline` from backend with the virtual environment active. |
+| backend/tests/ | Holds the [future GitHub Actions checklist](backend/tests/README.md). |
 | backend/evaluation/ | Holds the [team evaluation plan](backend/evaluation/README.md#v2-team-plan) and previous diagnostic tools. |
 | frontend/src/ | main.tsx routes to the portal or Admin.tsx. The widget handles session state, streamed events and citation details. |
 | frontend/scripts/ | Browser helpers for PDFs, sitemaps and public website fallback. |

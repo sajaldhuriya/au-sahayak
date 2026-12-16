@@ -54,7 +54,7 @@ try {
 }
 ```
 
-backend/scripts/run_ingestion.py invokes the same CLI. The separate build_v2_cpu.py reproduces a specific historical 314-PDF batch and requires its original report files and cached models. Do not use it for routine refreshes.
+The historical builder `backend/scripts/build_v2_cpu.py` reproduces a specific historical 314-PDF batch and requires its original report files and cached models. Do not use it for routine refreshes.
 
 
 ## 1. Start the local application
@@ -94,18 +94,9 @@ Start-Process -FilePath 'msedge.exe' -ArgumentList 'http://localhost:5173/'
 
 This opens the page only. The removed VS Code launch profile also attached the Edge debugger with `frontend/` as its web root. Use Edge DevTools (F12) for browser debugging.
 
-## 3. Run backend tests
+## 3. Backend checks
 
-```powershell
-Push-Location .\backend
-try {
-    .\.venv\Scripts\python.exe -m pytest -q
-} finally {
-    Pop-Location
-}
-```
-
-This is the backend test suite. The full RAG evaluation is a separate workflow.
+The backend test suite is deferred. See the [GitHub Actions checklist](backend/tests/README.md) for planned checks and the location of the previous tests.
 
 ## 4. Build the frontend
 
