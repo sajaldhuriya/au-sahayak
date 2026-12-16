@@ -1,71 +1,201 @@
+import hmac
 import sqlite3
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import List, Optional
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from typing import Optional
+from urllib.parse import urlsplit
 
-from app.cache.semantic_cache import SemanticCache
-from app.graph.workflow import AUSahayakWorkflow
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+
+from app.config import settings
+from app.guardrails.input_guard import sanitize_pii, validate_user_input
 from app.ingestion.pipeline import run_ingestion_pipeline
+from app.ingestion.refresh import index_lock
+from app.retrieval.web_search_tool import is_au_bank_url
 from app.schemas import IngestionStats
-from app.support.known_issues_kb import ClusterNotFoundError, KnownIssuesKBPromoter
-from app.support.models import PromoteKBRequest, TicketCluster, TicketStatus
+from app.support.known_issues_kb import ClusterNotFoundError
+from app.support.models import PromoteKBRequest, TicketStatus
 
-router = APIRouter(prefix="/api/admin", tags=["Staff Operations & Admin"])
+
+def staff(request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    if not settings.ADMIN_SECRET_KEY:
+        raise HTTPException(503, "Configure ADMIN_SECRET_KEY in the project .env file.")
+    expected = "Bearer " + settings.ADMIN_SECRET_KEY
+    if not hmac.compare_digest(
+        request.headers.get("authorization", "").encode(), expected.encode()
+    ):
+        raise HTTPException(401, "Check your staff key.")
+
+
+router = APIRouter(
+    prefix="/api/admin",
+    tags=["Staff Operations & Admin"],
+    dependencies=[Depends(staff)],
+)
+
+
+@contextmanager
+def exclusive():
+    if not index_lock.acquire(False):
+        raise HTTPException(409, "An index update is already running.")
+    try:
+        yield
+    finally:
+        index_lock.release()
+
+
+ticket_lock = threading.Lock()
 
 
 class UpdateClusterStatusRequest(BaseModel):
     status: TicketStatus
+    resolution: str = Field(default="", max_length=2000)
+    updated_at: str
 
 
-@router.get("/clusters", response_model=List[TicketCluster])
+class Schedule(BaseModel):
+    enabled: bool
+
+
+def clean_cluster(cluster):
+    data = cluster.model_dump(exclude={"session_ids", "sample_queries", "page_urls"})
+    for key in ("canonical_title", "issue_summary", "staff_resolution"):
+        if data[key]:
+            data[key] = sanitize_pii(data[key])[0]
+    return data
+
+
+@router.get("/clusters")
 def list_ticket_clusters(request: Request, status: Optional[TicketStatus] = None):
-    workflow: AUSahayakWorkflow = request.app.state.workflow
-    return workflow.nodes.cluster_manager.list_clusters(status=status)
+    manager = request.app.state.workflow.nodes.cluster_manager
+    return [clean_cluster(c) for c in manager.list_clusters(status=status)]
+
+
+@router.get("/board")
+def board(request: Request):
+    app = request.app.state
+    searcher = app.workflow.nodes.retriever.searcher
+    try:
+        count = searcher.client.count(searcher.collection_name, exact=True).count
+    except Exception:
+        count = None
+    with sqlite3.connect(
+        settings.STATE_DB_PATH.as_uri() + "?mode=ro", uri=True
+    ) as conn:
+        records, indexed = conn.execute(
+            "SELECT COUNT(*), MAX(updated_at) FROM ingestion_state"
+        ).fetchone()
+    return dict(
+        collection=searcher.collection_name,
+        vectors=count,
+        records=records,
+        indexed=indexed,
+        refresh=app.refresh.snapshot(),
+        clusters=list_ticket_clusters(request),
+        metrics=app.telemetry.summarize(app.semantic_cache.stats()),
+    )
+
+
+@router.post("/refresh", status_code=202)
+def refresh(request: Request):
+    if not request.app.state.refresh.start():
+        raise HTTPException(409, "An index update is already running.")
+    return request.app.state.refresh.snapshot()
+
+
+@router.put("/schedule")
+def schedule(body: Schedule, request: Request):
+    request.app.state.refresh.schedule(body.enabled)
+    return request.app.state.refresh.snapshot()
 
 
 @router.patch("/clusters/{cluster_id}/status")
-def update_cluster_status(cluster_id: str, body: UpdateClusterStatusRequest, request: Request):
-    workflow: AUSahayakWorkflow = request.app.state.workflow
-    db_path = workflow.nodes.cluster_manager.db_path
+def update_cluster_status(
+    cluster_id: str, body: UpdateClusterStatusRequest, request: Request
+):
+    db_path = request.app.state.kb_promoter.support_db_path
     now = datetime.now(timezone.utc).isoformat()
-
-    with sqlite3.connect(db_path) as conn:
+    if body.status == TicketStatus.PROMOTED_TO_KB:
+        raise HTTPException(400, "Use the reviewed publication workflow.")
+    note = body.resolution.strip()
+    if body.status == TicketStatus.RESOLVED and (not note or sanitize_pii(note)[1]):
+        raise HTTPException(400, "Add a resolution without personal information.")
+    with ticket_lock, sqlite3.connect(db_path) as conn:
         cur = conn.execute(
-            "UPDATE ticket_clusters SET status = ?, updated_at = ? WHERE cluster_id = ?",
-            (body.status.value, now, cluster_id),
+            """UPDATE ticket_clusters SET status=?, updated_at=?, staff_resolution=?
+               WHERE cluster_id=? AND updated_at=? AND status!='promoted_to_kb'""",
+            (
+                body.status.value,
+                now,
+                note if body.status == TicketStatus.RESOLVED else None,
+                cluster_id,
+                body.updated_at,
+            ),
         )
         if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail=f"Cluster '{cluster_id}' not found.")
-
+            raise HTTPException(
+                409, "This issue changed. Reopen it from the live queue."
+            )
     return {"cluster_id": cluster_id, "status": body.status.value, "updated_at": now}
 
 
-@router.post("/promote-kb", response_model=TicketCluster)
+@router.post("/promote-kb")
 def promote_cluster_to_kb(req: PromoteKBRequest, request: Request):
-    promoter: KnownIssuesKBPromoter = request.app.state.kb_promoter
-    cache: SemanticCache = request.app.state.semantic_cache
-    try:
-        updated = promoter.promote_cluster_to_kb(req)
-        cache.clear()
-        return updated
-    except ClusterNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    promoter = request.app.state.kb_promoter
+    if (
+        not is_au_bank_url(req.reference_url)
+        or urlsplit(req.reference_url).query
+        or urlsplit(req.reference_url).fragment
+        or "\\" in req.reference_url
+        or "reference_url" not in req.model_fields_set
+    ):
+        raise HTTPException(
+            400, "Provide a public AU HTTPS source without query parameters."
+        )
+    for text, limit in [(req.approved_title, 160), (req.approved_answer, 1800)]:
+        checked = validate_user_input(text)
+        if (
+            not text.strip()
+            or len(text) > limit
+            or checked.blocked
+            or checked.pii_redacted
+        ):
+            raise HTTPException(
+                400, "Review the public text and remove sensitive information."
+            )
+    with exclusive(), ticket_lock:
+        with sqlite3.connect(promoter.support_db_path) as db:
+            row = db.execute(
+                "SELECT status FROM ticket_clusters WHERE cluster_id=?",
+                (req.cluster_id,),
+            ).fetchone()
+        if not row:
+            raise HTTPException(404, "Issue not found.")
+        if row[0] != "resolved":
+            raise HTTPException(409, "Resolve this issue before publishing.")
+        try:
+            updated = promoter.promote_cluster_to_kb(
+                req.model_copy(update={"category": None})
+            )
+            request.app.state.semantic_cache.clear()
+            return clean_cluster(updated)
+        except ClusterNotFoundError as exc:
+            raise HTTPException(404, "Issue not found.") from exc
 
 
 @router.post("/ingest", response_model=IngestionStats)
 def trigger_delta_ingestion(request: Request, full_rebuild: bool = False):
     if full_rebuild:
-        raise HTTPException(status_code=400, detail="This endpoint supports incremental ingestion only.")
-    cache: SemanticCache = request.app.state.semantic_cache
-    stats = run_ingestion_pipeline()
-    if stats.processed_records > 0 or stats.deleted_records > 0:
-        cache.clear()
-    return stats
+        raise HTTPException(400, "This endpoint supports incremental ingestion only.")
+    with exclusive():
+        return run_ingestion_pipeline(
+            cache_path=request.app.state.semantic_cache.db_path
+        )
 
 
 @router.post("/cache/clear")
 def clear_semantic_cache(request: Request):
-    cache: SemanticCache = request.app.state.semantic_cache
-    removed = cache.clear()
-    return {"cleared_entries": removed}
+    return {"cleared_entries": request.app.state.semantic_cache.clear()}

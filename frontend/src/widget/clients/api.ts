@@ -81,9 +81,59 @@ function retryDelay(headers: Headers) {
   return Number.isFinite(delay) ? Math.min(10000, Math.max(250, delay)) : 750;
 }
 
-export async function pollTurn(session: Session, turn: Turn, onUpdate: (turn: Turn) => void, wait = 0) {
+export async function recordPaint(session: Session, turnId: string, firstVisibleMs: number) {
+  await request<void>(turnPath(session.id, turnId) + '/paint', {
+    method: 'POST', headers: {...jsonHeaders, 'X-CSRF-Token': session.csrf},
+    body: JSON.stringify({firstVisibleMs}),
+  });
+}
+
+export async function cancelTurn(session: Session, turnId: string) {
+  return (await request<Turn>(turnPath(session.id, turnId) + '/cancel', {
+    method: 'POST', headers: {'X-CSRF-Token': session.csrf},
+  })).data;
+}
+
+type Progress = (stage: string, verified?: string) => void;
+
+function watchTurn(url: string, turn: Turn, update: (turn: Turn) => void, progress: Progress) {
+  return new Promise<Turn | undefined>(resolve => {
+    if (typeof EventSource === 'undefined') return resolve(undefined);
+    const stream = new EventSource(url + '/events', {withCredentials: true});
+    const timer = window.setTimeout(() => finish(), 90000);
+    function finish(result?: Turn) {
+      window.clearTimeout(timer);
+      stream.close();
+      resolve(result);
+    }
+    stream.onerror = () => finish();
+    stream.onmessage = event => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.kind === 'progress') {
+          update({...turn, question: msg.question, status: 'processing'});
+          progress(msg.stage);
+        } else if (msg.kind === 'verified') {
+          progress('verified', msg.text);
+        } else if (msg.kind === 'final' && msg.turn.id === turn.id) {
+          finish(msg.turn);
+        } else finish();
+      } catch { finish(); }
+    };
+  });
+}
+
+export async function pollTurn(session: Session, turn: Turn, onUpdate: (turn: Turn) => void, wait = 0,
+                               progress?: Progress) {
   const url = turnPath(session.id, turn.id);
-  const deadline = Date.now() + 90000;
+  const deadline = Date.now() + 300000;
+  if (progress && (turn.status === 'queued' || turn.status === 'processing')) {
+    onUpdate(turn);
+    const final = await watchTurn(url, turn, onUpdate, progress).catch(() => undefined);
+    if (final) { onUpdate(final); return final; }
+    progress('processing');
+    wait = 0;
+  }
   while (turn.status === 'queued' || turn.status === 'processing') {
     onUpdate(turn);
     if (Date.now() >= deadline) throw new ChatApiError(0, 'poll_timeout');
@@ -98,12 +148,12 @@ export async function pollTurn(session: Session, turn: Turn, onUpdate: (turn: Tu
 }
 
 export async function submitTurn(session: Session, pageKey: string, input: TurnInput, idempotencyKey: string,
-                                 onUpdate: (turn: Turn) => void, replyToTurnId?: string) {
+                                 onUpdate: (turn: Turn) => void, replyToTurnId?: string, progress?: Progress) {
   const {data, headers} = await request<Turn>(path(session.id) + '/turns', {
     method: 'POST',
     headers: {...jsonHeaders, 'Idempotency-Key': idempotencyKey, 'X-CSRF-Token': session.csrf},
     body: JSON.stringify({input, pageContext: {pageKey}, replyToTurnId}),
   });
   if (headers.get('Location') !== turnPath(session.id, data.id)) throw new ChatApiError(502, 'invalid_turn');
-  return pollTurn(session, data, onUpdate, retryDelay(headers));
+  return pollTurn(session, data, onUpdate, retryDelay(headers), progress);
 }

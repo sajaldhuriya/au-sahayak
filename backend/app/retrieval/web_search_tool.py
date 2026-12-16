@@ -1,14 +1,17 @@
 import logging
+from time import monotonic
 import html
 import re
 from typing import List, Tuple
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+from dotenv import dotenv_values
 from pydantic import BaseModel
 
 from app.config import settings
-from app.observability import capture, event, span, usage
+from app.llm_resilience import GroqHealth
+from app.observability import capture, event, fingerprint, span, usage
 
 logger = logging.getLogger(__name__)
 AU_BANK_DOMAINS = ("au.bank.in", "aubank.in")
@@ -46,6 +49,11 @@ class AUBankWebFallback:
     ):
         self.allowed_domains = allowed_domains
         self.max_results = max_results
+        self.health = GroqHealth()
+        self.use_groq_browser = True
+        self.page_selector = None
+        self.ranker = None
+        self.interactive = dotenv_values(settings.PROJECT_ROOT / ".env", interpolate=False).get("AU_WEB_INTERACTIVE") == "1"
 
     def _read_page(self, client: httpx.Client, url: str, query: str) -> tuple[str, str] | None:
         for _ in range(3):
@@ -58,7 +66,11 @@ class AUBankWebFallback:
                         return None
                     url = urljoin(url, target)
                     continue
+                if response.headers.get("cf-mitigated") == "challenge":
+                    event("web.http", "challenge", status_code=response.status_code)
+                    return None
                 if response.status_code != 200 or "text/html" not in response.headers.get("content-type", ""):
+                    event("web.http", "rejected", status_code=response.status_code)
                     return None
                 body = bytearray()
                 for chunk in response.iter_bytes():
@@ -71,21 +83,14 @@ class AUBankWebFallback:
             return None
 
         if self._challenge(source):
+            event("web.http", "challenge")
             return None
         main = re.search(r"<main\b[^>]*>(.*?)</main>", source, re.I | re.S)
         content = main[1] if main else source
         content = re.sub(r"<(script|style|nav|footer|header)\b[^>]*>.*?</\1>", " ", content, flags=re.I | re.S)
         content = re.sub(r"</(?:p|li|h[1-6]|tr|section|div)>|<br\s*/?>", "\n", content, flags=re.I)
-        paragraphs = list(dict.fromkeys(
-            " ".join(line.split()) for line in html.unescape(re.sub(r"<[^>]+>", " ", content)).splitlines()
-            if len(line.split()) >= 4
-        ))
-        words = set(re.findall(r"[\w]+", query.lower())) - {
-            "au", "bank", "what", "which", "for", "the", "and", "are", "does", "have", "offer", "of", "is", "to",
-        }
-        ranked = sorted(paragraphs, key=lambda line: len(words.intersection(re.findall(r"[\w]+", line.lower()))),
-                        reverse=True)
-        text = "\n".join(ranked[:12])[:3000]
+        paragraphs = [" ".join(line.split()) for line in html.unescape(re.sub(r"<[^>]+>", " ", content)).splitlines()]
+        text = self._excerpt("\n".join(paragraphs), query)
         return (url, text) if text else None
 
     @staticmethod
@@ -93,27 +98,103 @@ class AUBankWebFallback:
         """Select nearby source lines together so headings stay with short values."""
         lines = [re.sub(r"^L\d+:\s*", "", line).strip() for line in content.splitlines()]
         lines = [line for line in lines if line and not line.startswith(("URL:", "https://"))]
-        terms = set(re.findall(r"\w+", query.casefold())) - {
-            "au", "bank", "small", "finance", "the", "what", "for", "a", "an", "of", "how", "to", "in", "is", "are",
-        }
-        scores = [len(terms.intersection(re.findall(r"\w+", line.casefold()))) for line in lines]
-        if not any(scores):
+        # Rank compact windows and preserve their original order. A heading,
+        # short address or table row may be the only place an entity is named.
+        stop = set("au bank finance small the what which where when does about for are how and this that with from of to by in or us my on is if at do it an be as me".split())
+
+        def tokens(value):
+            return {w.rstrip("s") if len(w) > 4 else w
+                    for w in re.findall(r"\w+", value.casefold())
+                    if (len(w) > 2 or w.isdigit() or w.isalpha() and len(w) == 2) and w not in stop}
+
+        terms = tokens(query)
+        if not terms:
             return ""
+        # Avoid discarding long paragraphs just because a whole line exceeds the budget.
+        expanded = []
+        for line in lines:
+            if len(line) > 1400 and " | " not in line:
+                expanded.extend(re.split(r"(?<=[.!?।])\s+", line))
+            else:
+                expanded.append(line)
+        lines = expanded
+        words = [terms & tokens(line) for line in lines]
+        if not any(words):
+            return ""
+        # Short articles often contain the answer below a single matching heading.
+        # Include them intact instead of selecting a few disconnected lines.
+        if sum(len(line) + 1 for line in lines) <= 3400:
+            return "\n".join(lines)
+        sections = []
+        start = 0
+        for index, line in enumerate(lines):
+            if re.match(r"^#{1,6}\s", line):
+                if index > start:
+                    sections.append((start, index))
+                start = index
+        sections.append((start, len(lines)))
+        ranked_sections = []
+        for start, end in sections:
+            matched = set().union(*words[start:end])
+            if not matched:
+                continue
+            score = len(matched) + 2 * len(words[start])
+            ranked_sections.append((-score, start, end))
         selected = set()
-        remaining = 3000
-        for i in sorted(range(len(lines)), key=scores.__getitem__, reverse=True):
-            if not scores[i]:
-                break
-            nearby = set(range(max(0, i - 2), min(len(lines), i + 6))) - selected
-            size = sum(len(lines[n])+1 for n in nearby)
-            if size <= remaining:
-                selected.update(nearby)
+        remaining = 5200
+        for _, start, end in sorted(ranked_sections):
+            size = sum(len(line) + 2 for line in lines[start:end])
+            if size <= min(remaining, 3000) and re.match(r"^#{1,6}\s", lines[start]):
+                selected.update(range(start, end))
                 remaining -= size
-        return "\n".join(lines[i] for i in sorted(selected))
+        scores = []
+        for i, exact in enumerate(words):
+            if not exact:
+                continue
+            around = set().union(*words[max(0, i - 1):i + 4])
+            scores.append((2 * len(exact) + len(around), i))
+        # An oversized section is expanded around the most relevant matching lines.
+        heading = {}
+        for start, end in sections:
+            if lines[start].startswith("#"):
+                heading.update(dict.fromkeys(range(start, end), start))
+        for _, i in sorted(scores, key=lambda pair: (-pair[0], pair[1])):
+            if i in selected:
+                continue
+            nearby = [i, i-1, i+1, i+2, i+3, i+4, i-2]
+            if i in heading:
+                nearby = [heading[i], *(n for n in nearby if heading.get(n) == heading[i])]
+            for n in nearby:
+                if n < 0 or n >= len(lines) or n in selected:
+                    continue
+                size = len(lines[n]) + 2
+                if size > remaining:
+                    break
+                selected.add(n)
+                remaining -= size
+            if remaining < 40:
+                break
+        if selected and remaining > 4200:
+            # Sparse match: expand farther into the same section for qualifications.
+            for i in sorted(selected):
+                for n in range(i + 1, min(i + 18, len(lines))):
+                    if heading.get(n) != heading.get(i) or len(lines[n]) + 2 > remaining:
+                        break
+                    if n not in selected:
+                        selected.add(n)
+                        remaining -= len(lines[n]) + 2
+        chunks = []
+        previous = -1
+        for i in sorted(selected):
+            if i != previous + 1 and chunks:
+                chunks.append("")
+            chunks.append(lines[i])
+            previous = i
+        return "\n".join(chunks)
 
     def _browser_pages(self, query: str) -> List[WebSearchHit]:
         """Use opened pages only. Never trust model prose or search result snippets."""
-        if not settings.GROQ_API_KEY:
+        if not settings.GROQ_API_KEY or not self.health.ready(settings.WEB_SEARCH_MODEL_NAME):
             return []
         payload = {
             "model": settings.WEB_SEARCH_MODEL_NAME,
@@ -171,6 +252,8 @@ class AUBankWebFallback:
                     if len(hits) >= min(3, self.max_results):
                         return hits
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            if isinstance(exc, httpx.HTTPError):
+                self.health.failure(settings.WEB_SEARCH_MODEL_NAME, exc)
             logger.info("Search provider %s unavailable (%s).", "groq_browser", type(exc).__name__)
         return hits
 
@@ -184,7 +267,24 @@ class AUBankWebFallback:
                               r"verify you are human|cf-chl-|enable javascript and cookies to continue",
                               text[:8000], re.I))
 
-    def search(self, query: str) -> List[WebSearchHit]:
+    def cached_hits(self, query: str, hints) -> List[WebSearchHit]:
+        from app.guardrails.input_guard import validate_user_input
+        from app.retrieval.official_browser import cached_pages
+
+        guard = validate_user_input(query)
+        if guard.blocked or guard.pii_redacted or self.max_results < 1:
+            return []
+        hits = []
+        for page in cached_pages(guard.sanitized_query, hints):
+            if not self._allowed_page(page["url"]) or self._challenge(page["text"]):
+                continue
+            excerpt = self._excerpt(page["text"], guard.sanitized_query)
+            if excerpt:
+                hits.append(WebSearchHit(title=page["title"] or "AU Bank",
+                                         url=page["url"], snippet=excerpt))
+        return hits[:self.max_results]
+
+    def search(self, query: str, *, diagnostics=None, hints=None) -> List[WebSearchHit]:
         from app.guardrails.input_guard import validate_user_input
 
         guard = validate_user_input(query)
@@ -193,36 +293,60 @@ class AUBankWebFallback:
         query = guard.sanitized_query.strip()[:350]
         if re.search(r"\S+@\S+|(?:\d[ -]?){10,}", query):
             return []
-        hits = self._browser_pages(query)
+        hits = []
+        if self.page_selector is not None:
+            from app.retrieval.official_browser import read_official
+            pages, terms, reason = read_official(query, self.page_selector, self.interactive, hints, self.ranker)
+            for page in pages:
+                url, text = page["url"], page["text"]
+                if not self._allowed_page(url) or self._challenge(text) or any(h.url == url for h in hits):
+                    continue
+                excerpt = self._excerpt(text, terms)
+                event("web.excerpt", "selected" if excerpt else "miss", source=fingerprint(url),
+                      original_chars=len(text), chars=len(excerpt))
+                if excerpt:
+                    hits.append(WebSearchHit(title=page["title"] or "AU Bank", url=url, snippet=excerpt))
+            result = "hit" if hits else reason
+            event("web.provider", result, provider="au_browser", count=len(hits))
+            if diagnostics is not None:
+                diagnostics.append(result)
+            if hits:
+                return hits[:self.max_results]
+        hits = self._browser_pages(query) if self.use_groq_browser else []
         if hits:
             event("web.provider", "hit", provider="groq_browser", count=len(hits))
             logger.info("AU web evidence from %s", "groq_browser")
             return hits
-        event("web.provider", "miss" if settings.GROQ_API_KEY else "skipped", provider="groq_browser")
+        event("web.provider", "miss" if self.use_groq_browser and settings.GROQ_API_KEY else "skipped", provider="groq_browser")
         if DDGS is not None:
             try:
-                engine = DDGS(timeout=4)
+                deadline = monotonic() + 6
+                engine = DDGS(timeout=2)
                 seen = set()
-                with httpx.Client(timeout=3.0, follow_redirects=False) as client:
+                with httpx.Client(timeout=2.0, follow_redirects=False) as client:
                     for backend in ("startpage", "duckduckgo"):
+                        if monotonic() >= deadline:
+                            break
                         try:
                             with span("web.search", provider=backend):
                                 candidates = engine.text(f"site:au.bank.in {query}", max_results=self.max_results,
                                                          backend=backend)
                         except Exception as exc:
-                            event("web.provider", "failed", provider=backend, error=type(exc).__name__)
+                            reason = "no_results" if "no results found" in str(exc).lower() else "failed"
+                            event("web.provider", reason, provider=backend, error=type(exc).__name__)
                             logger.info("Search provider %s unavailable (%s).", backend, type(exc).__name__)
                             continue
                         for item in candidates or []:
                             url = item.get("href")
                             if not isinstance(url, str) or not self._allowed_page(url) or url in seen:
                                 continue
-                            if len(seen) >= 3:
+                            if len(seen) >= 3 or monotonic() >= deadline:
                                 break
                             seen.add(url)
                             try:
                                 page = self._read_page(client, url, query)
-                            except (httpx.HTTPError, ValueError, LookupError):
+                            except (httpx.HTTPError, ValueError, LookupError) as exc:
+                                event("web.page", "failed", provider=backend, error=type(exc).__name__)
                                 continue
                             if page and self._allowed_page(page[0]) and all(hit.url != page[0] for hit in hits):
                                 hits.append(WebSearchHit(title=item.get("title") or "AU Bank",

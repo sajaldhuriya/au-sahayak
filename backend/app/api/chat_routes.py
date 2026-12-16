@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -6,25 +7,32 @@ import re
 import secrets
 import sqlite3
 import time
+from functools import lru_cache
+from urllib.parse import urlsplit
 from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from app.observability import TurnCancelled, checkpoint, track_turn, turn_metrics
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.api.chat_session_store import SESSION_TTL, ReservedTurn, SessionStore
 from app.api.telemetry_routes import TelemetryEvent
 from app.config import settings
 from app.observability import event, turn_trace
 from app.graph.nodes import classify_intent, has_banking_topic
+from app.graph import dialogue
 from app.graph.state import AgentState, CitationItem, IntentType
 from app.graph.trace import TraceStep
+from app.graph.urgent import POLICY as URGENT_POLICY, REPORT_URL
+from app.graph.prompts import VERSION as PROMPT_VERSION
 from app.guardrails import validate_user_input
 from app.guardrails.input_guard import InputGuardResult, sanitize_pii
+from app.guardrails.safety import refusal
 from app.retrieval.web_search_tool import is_au_bank_url
 from app.support.models import TicketStatus
 
@@ -33,7 +41,7 @@ PREFIX = "/v1/chat/sessions"
 COOKIE = "au_widget"
 SUPPORT_URL = "https://www.au.bank.in/support/contact-us"
 FEES_URL = "https://www.au.bank.in/service-fee"
-POLICY_VERSION = "public-faq-v6-rag"
+POLICY_VERSION = "public-faq-v11-safety-" + PROMPT_VERSION
 SUPPORT_CHOICES = {
     "en": ("Continue troubleshooting", "Create demo ticket"),
     "hinglish": ("Yahin troubleshoot karein", "Demo ticket banayein"),
@@ -43,10 +51,6 @@ TOKEN_RE = re.compile(r"[0-9a-f]{64}")
 FINANCIAL_QUERY = re.compile(
     r"\b(?:fees?|charges?|rates?|interest|penalt(?:y|ies)|minimum balance|monthly balance|how much|charges kya)\b|"
     r"शुल्क|ब्याज|न्यूनतम शेष", re.IGNORECASE,
-)
-ACCOUNT_QUERY = re.compile(
-    r"\b(?:my (?:account|balance|transaction|loan|card|application|statement|payment|refund)|"
-    r"mera (?:account|balance|loan|card)|(?:account|transaction|reference) (?:number|id))\b", re.IGNORECASE,
 )
 FOLLOW_UP = re.compile(
     r"^(?:and\b|aur\b|what about\b|how about\b|और|how many[?.! ]*$|"
@@ -113,8 +117,45 @@ class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+@lru_cache(maxsize=2)
+def indexed_pages(path, modified):
+    pages = {}
+    if modified:
+        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+            for url, title in db.execute("SELECT base_url, min(title) FROM parent_chunks GROUP BY base_url"):
+                if is_au_bank_url(url) and not urlsplit(url).path.lower().endswith(".pdf"):
+                    key = "au_" + hashlib.sha256(url.rstrip("/").encode()).hexdigest()[:24]
+                    pages[key] = (title[:180], url)
+    return pages
+
+
+def page_index():
+    path = settings.PARENT_DB_PATH.resolve()
+    return indexed_pages(path, path.stat().st_mtime_ns if path.is_file() else 0)
+
+
+def page_for_url(url):
+    if not is_au_bank_url(url):
+        raise ValueError("Untrusted page")
+    canonical = urlsplit(url)._replace(fragment="", query="").geturl().rstrip("/")
+    for key, (_, stored) in PAGES.items():
+        if canonical == stored.rstrip("/"):
+            return key
+    key = "au_" + hashlib.sha256(canonical.encode()).hexdigest()[:24]
+    if key not in page_index():
+        raise ValueError("Unknown indexed page")
+    return key
+
+
 class PageContext(Contract):
     pageKey: Identifier
+
+    @model_validator(mode="before")
+    @classmethod
+    def resolve_url(cls, value):
+        if isinstance(value, dict) and set(value) == {"pageUrl"} and isinstance(value["pageUrl"], str):
+            return {"pageKey": page_for_url(value["pageUrl"])}
+        return value
 
 
 class SessionCreate(Contract):
@@ -155,7 +196,7 @@ class ChatRequest(Contract):
     session_id: Identifier
     message: str = Field(max_length=2000)
     current_url: str | None = None
-    category: str | None = None
+    category: str | None = Field(default=None, max_length=120)
 
 
 class ChatTicket(BaseModel):
@@ -216,6 +257,7 @@ class Answer(BaseModel):
     ticket: ChatTicket | None = None
     cacheHit: bool
     latencyMs: float
+    metrics: dict[str, float | int] | None = None
     diagnosticTurnCount: int
 
 
@@ -226,6 +268,11 @@ class TurnResponse(BaseModel):
     question: str
     answer: Answer | None = None
     failureCode: str | None = None
+    firstVisibleMs: int | None = None
+
+
+class PaintTiming(Contract):
+    firstVisibleMs: int = Field(strict=True, ge=0, le=300000)
 
 
 class TurnPage(BaseModel):
@@ -234,6 +281,8 @@ class TurnPage(BaseModel):
 
 
 def page(key: str) -> tuple[str, str]:
+    if key.startswith("au_") and key in page_index():
+        return page_index()[key]
     if key not in PAGES:
         raise HTTPException(422, "unknown_page")
     return PAGES[key]
@@ -335,10 +384,11 @@ def reserve_turn(request: Request, session_id: str, token: str, owner: str, payl
     digest = hmac.digest(
         bytes.fromhex(token), f"chat-turn:{session_id}:{payload.model_dump_json()}".encode(), "sha256"
     ).hex()
-    question = guard.sanitized_query if not guard.blocked and not guard.pii_redacted else ""
+    # Persist user text only after the full policy succeeds. Even a failed
+    # or interrupted background job must never leave an unscreened question.
     reserved = request.app.state.sessions.reserve(
-        session_id, owner, key, digest, question, page_key, reply_to,
-        use_previous=bool(question and FOLLOW_UP.search(question)),
+        session_id, owner, key, digest, "", page_key, reply_to,
+        use_previous=False,  # Resolve from bounded, sanitized history after the input guard.
         support_choice=support_choice,
     )
     return reserved, guard
@@ -377,6 +427,64 @@ def get_turn(session_id: Identifier, turn_id: Identifier, request: Request, resp
     if rows[0]["status"] in {"queued", "processing"}:
         response.headers["Retry-After"] = "1"
     return turn_response(rows[0])
+
+
+@router.post(PREFIX + "/{session_id}/turns/{turn_id}/paint", status_code=204, operation_id="recordTurnPaint")
+def record_turn_paint(session_id: Identifier, turn_id: Identifier, payload: PaintTiming, request: Request):
+    _, owner, _ = authorize(request, session_id, write=True)
+    if request.app.state.sessions.record_paint(session_id, owner, turn_id, payload.firstVisibleMs):
+        from app.trace_export import export_paint
+        export_paint(turn_id, payload.firstVisibleMs)
+    return Response(status_code=204)
+
+
+@router.post(PREFIX + "/{session_id}/turns/{turn_id}/cancel", response_model=TurnResponse,
+             response_model_exclude_none=True, operation_id="cancelTurn")
+def cancel_turn(session_id: Identifier, turn_id: Identifier, request: Request):
+    _, owner, _ = authorize(request, session_id, write=True)
+    return turn_response(request.app.state.sessions.cancel(session_id, owner, turn_id))
+
+
+@router.get(PREFIX + "/{session_id}/turns/{turn_id}/events", operation_id="streamTurn")
+def stream_turn(session_id: Identifier, turn_id: Identifier, request: Request):
+    _, owner, _ = authorize(request, session_id)
+    store = request.app.state.sessions
+    rows = store.turns(session_id, owner, turn_id=turn_id)
+    if not rows:
+        raise HTTPException(404, "not_found")
+
+    def frame(kind, **payload):
+        return "data: " + json.dumps({"kind": kind, **payload}) + "\n\n"
+
+    async def events(row):
+        previous = None
+        heartbeat = time.monotonic()
+        while row["status"] in {"queued", "processing"}:
+            current = (row["stage"] or row["status"], row["question"])
+            if current != previous:
+                yield frame("progress", stage=current[0], question=current[1])
+                previous = current
+            elif time.monotonic() - heartbeat > 10:
+                yield ": keepalive\n\n"
+                heartbeat = time.monotonic()
+            await asyncio.sleep(0.25)
+            try:
+                latest = await asyncio.to_thread(store.turns, session_id, owner, turn_id=turn_id)
+            except HTTPException:
+                return
+            if not latest:
+                return
+            row = latest[0]
+        turn = turn_response(row).model_dump(mode="json", exclude_none=True)
+        # Stream complete verified statements only after final validation and persistence.
+        answer = turn.get("answer", {})
+        if row["status"] == "complete" and answer.get("kind") == "cited_answer":
+            for line in answer["text"].splitlines(keepends=True):
+                yield frame("verified", text=line)
+        yield frame("final", turn=turn)
+
+    return StreamingResponse(events(rows[0]), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"})
 
 
 @router.get(PREFIX + "/{session_id}/turns", response_model=TurnPage,
@@ -419,7 +527,9 @@ def get_legacy_session(session_id: Identifier, request: Request):
     _, _, row = authorize(request, session_id)
     return {
         "session_id": session_id, "diagnostic_turn_count": row["diagnostic_turns"],
-        "diagnostic_notes": json.loads(row["diagnostic_notes"]), "chat_history": json.loads(row["history"]),
+        "diagnostic_notes": json.loads(row["diagnostic_notes"]),
+        "chat_history": [{"role": turn["role"], "content": turn["content"]}
+                         for turn in json.loads(row["history"])],
     }
 
 
@@ -434,6 +544,7 @@ def turn_response(row: dict) -> TurnResponse:
     return TurnResponse(
         id=row["id"], createdAt=datetime.fromtimestamp(row["created_at"], UTC), status=row["status"],
         question=row["question"], answer=saved["answer"] if saved else None, failureCode=row.get("failure_code"),
+        firstVisibleMs=row.get("first_visible_ms"),
     )
 
 
@@ -454,8 +565,10 @@ def process_turn(state, reserved: ReservedTurn, guard: InputGuardResult,
     if not sessions.start(turn_id):
         return
     try:
-        with turn_trace(turn_id):
+        with turn_trace(turn_id), track_turn(sessions, turn_id):
             process_and_save(state, reserved, guard, reply_to, category)
+    except TurnCancelled:
+        return
     except Exception as exc:
         # Exception messages can contain customer data.
         logger.error("Chat turn %s failed (%s)", turn_id, type(exc).__name__)
@@ -469,25 +582,94 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
     page_key, language = session["page_key"], session["language"]
     label, url = page(page_key)
     query = guard.sanitized_query
-    history = json.loads(session["history"])
-    notes = json.loads(session["diagnostic_notes"])
+    # Existing sessions can predate the current guard. Screen them again
+    # before reusing context for a model, retrieval or ticket request.
+    history = [
+        {**item, "content": sanitize_pii(item["content"])[0]}
+        for item in json.loads(session["history"])
+    ]
+    # The latest assistant entry carries a bounded list of approved user requests.
+    # Pull it out before topic filtering and never forward arbitrary history metadata.
+    pending = []
+    if history and not reserved.support_choice:
+        saved_requests = history[-1].get("pending_requests", [])
+        if isinstance(saved_requests, list):
+            for request in saved_requests[-4:]:
+                if isinstance(request, str) and 0 < len(request) <= 2000:
+                    checked = validate_user_input(request)
+                    if not (checked.blocked or checked.pii_redacted or dialogue.private_request(request)):
+                        pending.append(checked.sanitized_query)
+    for entry in history:
+        entry.pop("pending_requests", None)
+    notes = [sanitize_pii(note)[0] for note in json.loads(session["diagnostic_notes"])]
+    if category and sanitize_pii(category)[1]:
+        category = None
+    parent = reserved.previous_question
+    if parent and sanitize_pii(parent)[1]:
+        parent = None
+    account_specific = dialogue.private_request(query)
+    safety_history = []
+    # Both API endpoints enter here before topic switches, cache or graph execution.
+    if guard.incident:
+        decision = "urgent"
+    elif guard.pii_redacted:
+        decision = "private_data"
+    elif guard.blocked:
+        decision = "local_policy"
+    elif account_specific:
+        decision = "account_specific"
+    elif reserved.support_choice:
+        # Server-defined button labels, bound to a previously offered action.
+        decision = "support_choice"
+    else:
+        safety_history = state.sessions.safety_history(session["id"])
+        decision = state.workflow.nodes.screen_request(query, safety_history, parent, category)
+    if decision in {"urgent_fraud", "urgent_scam", "urgent_card", "urgent_device"}:
+        guard = guard.model_copy(update={
+            "incident": decision.removeprefix("urgent_"), "blocked": True, "sanitized_query": "",
+        })
+        decision = "urgent"
+    event("safety.decision", decision, count=len(safety_history))
+    if decision not in {"allow", "urgent", "support_choice", "account_specific", "local_policy"}:
+        if decision not in {"private_data", "harmful_activity", "instruction_abuse"}:
+            decision = "unavailable"
+        guard = guard.model_copy(update={
+            "blocked": True, "sanitized_query": "", "reason": refusal(decision, language),
+            "pii_redacted": decision == "private_data",
+        })
+    denied = guard.blocked or account_specific
+    event("guardrail.input", "urgent" if guard.incident else "blocked" if denied else "allowed",
+          reason=guard.incident or guard.rejection_category or decision,
+          sensitive=bool(guard.pii_redacted or account_specific))
+    approved_question = "" if denied else query
+    if denied:
+        query = ""
+    elif not state.sessions.approve_question(turn["id"], session["id"], query):
+        return
+    previous = None if denied else dialogue.resolve(query, history, parent)
     diagnostic_turns = session["diagnostic_turns"]
-    revision = state.semantic_cache.revision()
+    checkpoint()
+    revision = "urgent" if guard.incident else "policy" if denied else state.semantic_cache.revision()
     scope = json.dumps([POLICY_VERSION, revision, language, page_key, category or ""], separators=(",", ":"))
-    product_context = label if page_key in {"digital-savings", "value-savings"} else None
-    use_context = bool(reserved.previous_question)
+    product_context = label if page_key != "home" and not dialogue.switched(query, label) else None
+    use_context = bool(previous)
     financial = bool(FINANCIAL_QUERY.search(query))
-    account_specific = bool(ACCOUNT_QUERY.search(query)
-                            and not re.search(r"\b(?:open|opening|apply|eligibility|documents?|kyc)\b", query, re.I)
-                            and classify_intent(query, diagnostic_turns) == "faq_inquiry")
+    if not denied and notes and dialogue.switched(query, notes[0]) and not getattr(reserved, "support_choice", None):
+        notes, diagnostic_turns = [], 0
+    if not denied and not pending and history and (dialogue.SWITCH.search(query) or
+                    (not previous and dialogue.topics(query) and any(
+                        dialogue.switched(query, t["content"]) for t in history[-4:] if t["role"] == "user"))):
+        history = []
     cacheable = (
-        diagnostic_turns == 0 and not history and not guard.blocked and not guard.pii_redacted
-        and not reply_to and not use_context and has_banking_topic(query)
-        and not financial and not account_specific
+        not getattr(state, "live_trial", False) and
+        diagnostic_turns == 0 and not pending and not history and not guard.blocked and not guard.pii_redacted
+        and not reply_to and not use_context and (has_banking_topic(query) or re.search(r"\bfastag\b", query, re.I))
+        and not financial and not account_specific and not revision.startswith("pending-")
     )
     cache_url = None if page_key == "home" else url
+    event("cache.eligibility", "eligible" if cacheable else "skipped")
     policy_step = TraceStep(stage="request_policy", elapsedMs=round((time.perf_counter() - started) * 1000, 1),
-                            outcome="blocked" if guard.blocked or guard.pii_redacted else "allowed")
+                            outcome="blocked" if denied else "allowed")
     cache_started = time.perf_counter()
     cached = None
     if cacheable:
@@ -507,28 +689,61 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
     failure_reason = None
     ran_workflow = False
 
-    if guard.blocked:
-        final = AgentState(session_id=session["id"], user_query="", intent="out_of_scope",
-                           guardrail_blocked=True, answer=guard.reason or "Please enter an AU Bank question.")
-        failure_reason = "sensitive_input" if guard.pii_redacted else "input_policy"
-    elif guard.pii_redacted or account_specific:
-        final = AgentState(
-            session_id=session["id"], user_query=query, intent="out_of_scope",
-            guardrail_blocked=guard.pii_redacted,
-            answer="For help with your account, please use AU Bank’s official support channel.",
-        )
-        failure_reason = "sensitive_input" if guard.pii_redacted else "account_specific"
-    else:
+    if guard.incident:
         ran_workflow = True
         final = state.workflow.invoke(AgentState(
-            session_id=session["id"], user_query=query, current_url=url, category=category,
-            language=language, prior_query=reserved.previous_question if use_context else None,
+            session_id=session["id"], user_query="", language=language,
+            incident=guard.incident, trace=response_trace,
+        ))
+        checkpoint("committing")
+        final.citations = official_citations(final.citations)
+    elif guard.blocked:
+        final = AgentState(session_id=session["id"], user_query="", intent="out_of_scope",
+                           guardrail_blocked=True, answer=guard.reason or "Please enter an AU Bank question.")
+        failure_reason = ("sensitive_input" if guard.pii_redacted else
+                          "safety_unavailable" if decision == "unavailable" else "input_policy")
+    elif account_specific:
+        final = AgentState(
+            session_id=session["id"], user_query=query, intent="out_of_scope",
+            guardrail_blocked=True,
+            answer="For help with your account, please use AU Bank’s official support channel.",
+        )
+        failure_reason = "account_specific"
+    else:
+        ran_workflow = True
+        # Prior verified citations are navigation hints only, never current evidence.
+        hints = {}
+        if history and not reserved.support_choice:
+            for item in state.sessions.recent_citations(session["id"], page_key):
+                if is_au_bank_url(item["sourceUrl"]):
+                    label = (item.get("title") or "")[:100] + " " + (item.get("excerpt") or "")[:200]
+                    hints[item["sourceUrl"]] = sanitize_pii(label)[0]
+        workflow_input = AgentState(
+            discovery_hints=hints, pending_requests=pending,
+            session_id=session["id"], user_query=query, current_url=url if product_context else None, category=category,
+            language=language, prior_query=previous if use_context else None,
             product_context=product_context, page_key=page_key,
             support_choice=reserved.support_choice,
             cached_answer=cached.answer if citations else None, cached_citations=citations,
             diagnostic_turn_count=diagnostic_turns, diagnostic_notes=notes, chat_history=history,
             trace=response_trace,
-        ))
+        )
+        final = state.workflow.invoke(workflow_input)
+        used_cached = citations and final.trace[-1].stage == "use_cached_answer"
+        current_revision = state.semantic_cache.revision() if used_cached else revision
+        if current_revision != revision:
+            # The classifier may have been in flight when ingestion committed.
+            # Retry without the old answer. Never publish this turn into a newer scope.
+            cacheable = False
+            revision = current_revision
+            final = state.workflow.invoke(workflow_input.model_copy(update={
+                "cached_answer": None, "cached_citations": [],
+            }))
+            event("cache.lookup", "revision_changed")
+        if final.language != language:
+            # An explicit request overrides the toggle for this response only.
+            language = final.language
+            cacheable = False
         final.citations = official_citations(final.citations)
         cache_hit = final.trace[-1].stage == "use_cached_answer"
         if citations and not cache_hit:
@@ -560,6 +775,9 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
     if reply_to:
         why["previousTurnId"] = reply_to
     actions = []
+    if guard.incident:
+        actions.append({"id": "urgent-report", "label": URGENT_POLICY[language]["link"],
+                        "type": "open_url", "url": REPORT_URL})
     if final.offer_support_choice:
         labels = SUPPORT_CHOICES[language]
         actions.extend([
@@ -586,6 +804,7 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
             for source in final.citations
         ],
         actions=actions, cacheHit=cache_hit, latencyMs=round(latency, 1),
+        metrics=(turn_metrics() or None) if settings.AU_QUERY_DEBUG else None,
         diagnosticTurnCount=final.diagnostic_turn_count,
         trace=final.trace if ran_workflow else response_trace,
         ticket=chat.escalated_cluster,
@@ -594,12 +813,34 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
     if ran_workflow:
         diagnostic_turns = 0 if cluster else final.diagnostic_turn_count
         notes = [] if cluster else final.diagnostic_notes
-    history.extend([
-        {"role": "user", "content": turn["question"]},
-        {"role": "assistant", "content": final.answer},
-    ])
+    if cluster or final.conversation_kind in {"resolved", "goodbye"} or guard.incident:
+        history, notes, diagnostic_turns = [], [], 0
+    elif not ran_workflow or not reserved.support_choice:
+        history.extend([
+            {"role": "user", "content": approved_question},
+            {"role": "assistant", "content": final.answer},
+        ])
+        outstanding = []
+        if not denied and not final.guardrail_blocked and not cluster:
+            if final.memory_action == "pause":
+                outstanding = pending
+            elif final.intent == "faq_inquiry" and final.needs_clarification and approved_question:
+                # Persist screened user text only, never model-generated answers or guesses.
+                outstanding = [*final.pending_requests, approved_question]
+                if len(outstanding) > 4:
+                    outstanding = [outstanding[0], *outstanding[-3:]]
+        if outstanding:
+            history[-1]["pending_requests"] = outstanding
+        if pending or outstanding:
+            event("memory.session", "pending" if outstanding else "cleared", count=len(outstanding))
+    # Retain only a coarse incident or refusal category outside regular history.
+    # This metadata stays server-side and follows the session's delete/expiry rules.
+    policy = "urgent_" + guard.incident if guard.incident else decision
+    if final.conversation_kind in {"resolved", "goodbye"}:
+        policy = "reset"
     saved = state.sessions.finish(
-        turn["id"], session["id"], json.dumps({"answer": answer.model_dump(), "chat": chat.model_dump(mode="json")}),
+        turn["id"], session["id"], json.dumps({"answer": answer.model_dump(),
+                                               "chat": chat.model_dump(mode="json"), "policy": policy}),
         diagnostic_turns, notes, history,
     )
     if saved:

@@ -100,10 +100,18 @@ def test_standalone_followup_and_web_fallback_verify_source(monkeypatch):
         def invoke(self, messages):
             sources = json.loads(messages[-1][1])["sources"]
             assert "under 18" in sources[0]["text"]
-            return {"answer": "Yes. See AU Kids Savings Account for eligible children under 18.", "source_numbers": [1]}
+            return {"claims": [{"text": "Yes. See AU Kids Savings Account for eligible children under 18.",
+                                "source_number": 1, "quote": sources[0]["text"]}]}
 
     workflow.nodes._intent_router = Classifier()
     workflow.nodes._evidence_writer = Writer()
+    class Reviewer:
+        def invoke(self, messages):
+            payload = json.loads(messages[-1][1])
+            assert payload["claims"][0]["id"] == 1
+            return {"verdict": "supported", "supported_ids": [1]}
+
+    workflow.nodes._claim_reviewer = Reviewer()
     reply = workflow.invoke(AgentState(session_id="test", user_query="is there any acciunt for less than 18",
         chat_history=[{"role": "user", "content": "types of accounts in au bank"}]))
     assert retriever.queries == [query]

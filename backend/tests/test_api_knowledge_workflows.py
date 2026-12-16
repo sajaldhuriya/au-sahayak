@@ -124,7 +124,10 @@ def test_delta_ingestion_and_staff_promotion(tmp_path, monkeypatch):
         qdrant=vector_store,
     )
 
+    monkeypatch.setattr(settings, "ADMIN_SECRET_KEY", "isolated-test-key")
     with TestClient(test_app) as client:
+        assert client.get("/api/admin/board").status_code == 401
+        client.headers["Authorization"] = "Bearer isolated-test-key"
         assert client.post("/api/admin/ingest?full_rebuild=true").status_code == 400
 
         cache.store("Test question", "Test answer", [])
@@ -177,10 +180,16 @@ def test_delta_ingestion_and_staff_promotion(tmp_path, monkeypatch):
         )
         payload = {
             "cluster_id": cluster.cluster_id,
+            "reference_url": "https://www.au.bank.in/",
             "approved_title": "Verified test resolution",
             "approved_answer": "Synthetic resolution for the isolated test.",
         }
         assert client.post("/api/admin/promote-kb", json={**payload, "cluster_id": "missing"}).status_code == 404
+        assert client.post("/api/admin/promote-kb", json=payload).status_code == 409
+        resolved = client.patch(f"/api/admin/clusters/{cluster.cluster_id}/status", json={
+            "status": "resolved", "resolution": "Private review completed.", "updated_at": cluster.updated_at,
+        })
+        assert resolved.status_code == 200
         promoted = client.post("/api/admin/promote-kb", json=payload)
         assert promoted.status_code == 200, promoted.text
         assert promoted.json()["status"] == "promoted_to_kb"
@@ -193,4 +202,5 @@ def test_delta_ingestion_and_staff_promotion(tmp_path, monkeypatch):
                 (point.payload["parent_id"],),
             ).fetchone()
         assert payload["approved_answer"] in row[0]
+        assert cluster.issue_summary not in row[0]
         assert local_qdrant.count("api_test", exact=True).count == 2

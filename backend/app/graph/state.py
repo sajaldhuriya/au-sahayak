@@ -2,6 +2,7 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 from app.graph.conversation import ConversationKind
 from app.graph.trace import TraceStep
+from app.guardrails.incident import Incident
 
 from app.retrieval.web_search_tool import WebSearchHit
 from app.schemas import HydratedParent
@@ -20,6 +21,7 @@ class CitationItem(BaseModel):
 
 
 class AgentState(BaseModel):
+    incident: Incident | None = None
     session_id: str
     user_query: str
     sanitized_query: str = ""
@@ -27,11 +29,15 @@ class AgentState(BaseModel):
     category: Optional[str] = None
     language: str = "en"
     prior_query: Optional[str] = None
+    pending_requests: list[str] = Field(default_factory=list)
+    memory_action: Literal["new", "continue", "revise", "pause"] = "new"
     search_query: str | None = None
+    subqueries: list[str] = Field(default_factory=list)
     support_choice: Literal["continue", "ticket"] | None = None
     product_context: str | None = None
     page_key: str = "home"
     cached_answer: str | None = None
+    discovery_hints: dict[str, str] = Field(default_factory=dict)
     cached_citations: List[CitationItem] = Field(default_factory=list)
 
     # Multi-turn conversation & diagnostic gate state
@@ -42,7 +48,7 @@ class AgentState(BaseModel):
     # Routing & guardrails
     intent: IntentType = "faq_inquiry"
     conversation_kind: ConversationKind | None = None
-    classifier: Literal["local_rules", "groq", "classifier_fallback"] = "local_rules"
+    classifier: Literal["local_rules", "groq", "deepseek", "classifier_fallback"] = "local_rules"
     guardrail_blocked: bool = False
     guardrail_reason: Optional[str] = None
 
@@ -55,7 +61,7 @@ class AgentState(BaseModel):
     # Output
     answer: str = ""
     generation_failed: bool = False
-    answer_source: Literal["groq", "local_excerpt", "local_prompt", "no_evidence", "official_catalog"] | None = None
+    answer_source: Literal["groq", "deepseek", "local_excerpt", "local_prompt", "no_evidence", "official_catalog"] | None = None
     trace: list[TraceStep] = Field(default_factory=list)
     citations: List[CitationItem] = Field(default_factory=list)
     needs_clarification: bool = False

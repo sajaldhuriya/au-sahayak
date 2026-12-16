@@ -1,4 +1,8 @@
 import hashlib
+import logging
+from collections import Counter, defaultdict
+from contextlib import closing
+from urllib.parse import urlsplit
 import json
 import re
 import sqlite3
@@ -9,14 +13,109 @@ from typing import Dict, List, Tuple
 from app.config import settings
 from app.schemas import ChildChunk, ParentChunk, RawWebRecord
 
-BOILERPLATE_MARKERS = [
-    r"\nCategory\s*\nList",
-    r"\nWhy AU\b",
-    r"\nBank anywhere anytime",
-    r"\nDownload AU 0101",
-    r"\n©\s*Copyright",
-    r"\nFrequently Asked Questions\s*\nView All",
+# The previous cleaner discarded everything from this point. Only inspect
+# that region for extra widgets, leaving previously indexed prose intact.
+_WIDGET_START = re.compile(
+    r"^(?:Category\s*\nList|Why AU\b|Bank anywhere anytime|Download AU 0101|"
+    r"©\s*Copyright|Frequently Asked Questions\s*\nView All)", re.I | re.M
+)
+
+
+def cleaning_revision(text: str) -> str | None:
+    first = _WIDGET_START.search(text)
+    if not first:
+        return None
+    previous = text[:first.start()].strip() if first.start() else text.strip()
+    cleaned = StructureChunker.strip_boilerplate(text)
+    if previous != cleaned:
+        return hashlib.sha256(cleaned.encode()).hexdigest()
+    return None
+
+
+# Match complete UI components. Never consume an arbitrary section up to the
+# next heading: even plain text and list items can contain product conditions.
+_RULE = r"(?:[-=]{3,}\n)?"
+_COMPONENTS = [
+    r"Category\nList\n(?:Showing results for\n)?(?:No results found\n)?"
+    r"(?:#{1,6} [^\n]+\n[\d,]+ Articles?\n)+",
+    rf"(?:AU )?Blogs\n{_RULE}(?:### [^\n]+\n\d+ min read[^\n]*\n)+",
+    rf"Why AU\??\n{_RULE}"
+    r"(?:\* ### (?:National presence|Get a bit more|Visit branches without the wait|"
+    r"Superfast app|Sustained growth)\n(?![#*])[^?\n]{1,140}\.\n)+",
+    rf"(?:### )?Bank anywhere anytime, on the AU 0101\nmobile app\n{_RULE}"
+    r"(?:\* [^?\n]{1,60}\n){0,5}Download the app\n"
+    r"(?:[\d,+.]+ lakh customers bank(?:ing)? on (?:the )?app\n)?",
+    rf"More from the world of AU\n{_RULE}### Home Loans\n[^?\n]{{1,100}}\n"
+    r"### Loans Against Vehicle\n[^?\n]{1,100}\n### Credit Cards\n"
+    r"Our range of cards for your range of needs\n",
+    rf"(?:### )?Our range of cards for your range of needs\n{_RULE}"
+    r"(?:\* (?:Xpress EMI|Silverspoon Dining Program|[\d,+]+ exclusive AU Rewardz)\n)*",
+    rf"(?:(?:### )?Great things are best enjoyed together\n{_RULE})?Refer this account to your friends and family\.\n",
+    r"Expand\n(?=Category\nList\n|#{1,6} )",
+    r"Fees & charges\nProduct features\nStatement and payment\nLost/stolen/damaged card\nGeneral Queries\n",
+    rf"Not sure which product is right for you\?\n{_RULE}### Customer support\n",
+    r"(?:Download AU 0101 - Digital Banking app\n)?©\s*Copyright[^\n]*\n"
+    r"(?:Disclaimer\n)?(?:Privacy Policy\n)?(?:[↑✕]\n)?",
+    r"Download AU 0101 - Digital Banking app\n",
 ]
+_NAVIGATION = re.compile(r"^(?:" + "|".join(_COMPONENTS) + ")", re.I | re.M)
+
+
+def audit_coverage(records, parent_db_path=None):
+    """Compare the full source inventory with persisted parents after publication.
+
+    Missing peer topics are review hints, never evidence or an ingestion veto.
+    """
+    db = parent_db_path or settings.PARENT_DB_PATH
+    if not db.is_file():
+        return
+    path = db.with_suffix(".coverage.json")
+    try:
+        with closing(sqlite3.connect(db)) as conn:
+            indexed = dict(conn.execute("SELECT record_id, full_text FROM parent_chunks"))
+        pages = defaultdict(list)
+        for record in records:
+            pages[record.url.split("#")[0].split("?")[0]].append(record)
+        groups = defaultdict(list)
+        findings = {}
+        for url, rows in pages.items():
+            missing = sum(r.record_id not in indexed for r in rows)
+            if missing:
+                findings[url] = {"unindexed_records": missing}
+            if url.lower().endswith(".pdf"):
+                continue
+            route = urlsplit(url).path.strip("/").split("/")
+            if len(route) < 2:
+                continue
+            # Compare section labels within the same website directory.
+            labels = {" ".join(r.sub_topic.casefold().split()) for r in rows
+                      if r.sub_topic.strip() and len(r.sub_topic) <= 90 and r.sub_topic != r.title}
+            # A single record may hold an entire page with many nested sections.
+            for record in rows:
+                labels.update(" ".join(h.casefold().split()) for h in re.findall(
+                    r"(?m)^#{1,6}[ \t]+([^\r\n]{2,90})$", record.content_markdown.replace("\r", "")))
+            content = " ".join(indexed.get(r.record_id, "").casefold() for r in rows)
+            groups[tuple(route[:-1])].append((url, labels, " ".join(content.split())))
+        for siblings in groups.values():
+            if len(siblings) < 4:
+                continue
+            counts = Counter(label for _, labels, _ in siblings for label in labels)
+            common = {label for label, count in counts.items() if count >= 0.6 * len(siblings)}
+            for url, _, content in siblings:
+                absent = sorted(label for label in common if label not in content)
+                if absent:
+                    findings.setdefault(url, {})["peer_sections_to_check"] = absent
+                if not content:
+                    findings.setdefault(url, {})["no_indexed_content"] = True
+        summary = {"pages": len(pages), "records": len(records),
+                   "unindexed_records": sum(v.get("unindexed_records", 0) for v in findings.values()),
+                   "pages_to_check": len(findings), "findings": findings}
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+        logging.getLogger(__name__).info("Coverage audit: %d pages to check in %s", len(findings), path)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        logging.getLogger(__name__).warning("Coverage audit unavailable (%s)", type(exc).__name__)
 
 
 class StructureChunker:
@@ -30,7 +129,40 @@ class StructureChunker:
         self.parent_db_path.parent.mkdir(parents=True, exist_ok=True)
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
+        self.tokenizer = None
+        self.token_limit = 512
         self._init_parent_db()
+
+    def use_encoder(self, encoder):
+        """Clone the tokenizer so counting cannot change embedding behavior."""
+        from tokenizers import Tokenizer
+        source = getattr(getattr(encoder, "model", None), "tokenizer", None)
+        if isinstance(source, Tokenizer):
+            self.token_limit = min(512, (source.truncation or {}).get("max_length", 512))
+            self.tokenizer = Tokenizer.from_str(source.to_str())
+            self.tokenizer.no_truncation()
+            self.tokenizer.no_padding()
+
+    def fit(self, header, piece):
+        if self.tokenizer is None:
+            yield piece
+            return
+        while piece:
+            encoded = self.tokenizer.encode(header + "\n" + piece)
+            if len(encoded.ids) <= self.token_limit:
+                yield piece
+                break
+            end = encoded.offsets[self.token_limit - 2][1] - len(header) - 1
+            if end <= 0:
+                raise ValueError("Chunk header exceeds the encoder budget")
+            boundary = max(piece.rfind("\n", end // 2, end), piece.rfind(" ", end // 2, end))
+            end = boundary if boundary > 0 else end
+            while end and len(self.tokenizer.encode(header + "\n" + piece[:end]).ids) > self.token_limit:
+                end -= 1
+            if not end:
+                raise ValueError("No text fits in the encoder budget")
+            yield piece[:end].strip()
+            piece = piece[end - min(end // 5, self.chunk_overlap):].strip()
 
     def _init_parent_db(self) -> None:
         with sqlite3.connect(self.parent_db_path) as conn:
@@ -54,12 +186,16 @@ class StructureChunker:
 
     @staticmethod
     def strip_boilerplate(text: str) -> str:
-        cleaned = text
-        for pattern in BOILERPLATE_MARKERS:
-            match = re.search(pattern, cleaned, flags=re.IGNORECASE)
-            if match:
-                cleaned = cleaned[: match.start()]
-        return cleaned.strip()
+        first = _WIDGET_START.search(text)
+        if not first:
+            return text.strip()
+        prefix = text[:first.start()]
+        tail = text[first.start():].replace("\r\n", "\n")
+        cleaned = _NAVIGATION.sub("", tail.rstrip("\n") + "\n")
+        return re.sub(
+            r"^(Frequently Asked Questions(?: \(FAQs\))?\n(?:[-=]{3,}\n)?)View All\n",
+            r"\1", prefix + cleaned, flags=re.I | re.M,
+        ).strip()
 
     @staticmethod
     def is_stub(cleaned_text: str, title: str, sub_topic: str) -> bool:
@@ -67,7 +203,7 @@ class StructureChunker:
         body = re.sub(r"[-=]{3,}", "", body)
         body = body.replace(title, "").replace(sub_topic, "")
         body = re.sub(r"\s+", " ", body).strip()
-        return len(body) < 40
+        return len(body) < 40 and not re.search(r"\?\s+\S|(?:₹|INR|Rs\.?)\s*\d|\d+(?:\.\d+)?%", body, re.I)
 
     def split_markdown_sections(self, text: str) -> List[str]:
         sections = re.split(r"\n(?=#{1,4}\s+|[^\n]+\n[=-]{3,}\n)", text)
@@ -143,6 +279,8 @@ class StructureChunker:
             else:
                 pieces = self.split_markdown_sections(body_only)
 
+            pieces = list(dict.fromkeys(part for piece in pieces
+                                        for part in self.fit(context_header, piece) if part))
             point_ids: List[str] = []
             for idx, piece in enumerate(pieces):
                 full_text = f"{context_header}\n{piece}"

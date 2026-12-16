@@ -3,7 +3,7 @@ export type SupportChoice = 'continue' | 'ticket';
 export type TurnInput = {type: 'text'; text: string} | {type: 'support_choice'; choice: SupportChoice};
 export type Citation = {id: string; title: string; sourceUrl: string; locator: string;
   excerpt?: string; pageMatch?: boolean; documents?: {url: string; label?: string; title?: string}[]};
-export type TraceStep = {stage: string; elapsedMs: number; outcome: string; count?: number | null};
+export type TraceStep = {stage: string; elapsedMs: number; outcome: string; count?: number | null; searchQuery?: string | null};
 export type Answer = {
   kind: 'conversation' | 'cited_answer' | 'clarification' | 'safe_fallback';
   text: string;
@@ -15,11 +15,13 @@ export type Answer = {
   trace?: TraceStep[];
   cacheHit: boolean;
   latencyMs: number;
+  metrics?: Record<string, number>;
   diagnosticTurnCount: number;
   ticket?: {cluster_id: string; status: string};
 };
 
 export type Turn = {
+  firstVisibleMs?: number;
   id: string;
   question: string;
   createdAt: string;

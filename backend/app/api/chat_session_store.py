@@ -52,6 +52,43 @@ class SessionStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_widget_turn
                 ON widget_turns (session_id) WHERE status IN ('queued', 'processing');
             """)
+        with self.connect(write=True) as conn:
+            if not any(row["name"] == "stage" for row in conn.execute("PRAGMA table_info(widget_turns)")):
+                conn.execute("ALTER TABLE widget_turns ADD COLUMN stage TEXT")
+            if not any(row["name"] == "first_visible_ms" for row in conn.execute("PRAGMA table_info(widget_turns)")):
+                conn.execute("ALTER TABLE widget_turns ADD COLUMN first_visible_ms INTEGER")
+
+    def record_paint(self, session_id, owner, turn_id, milliseconds):
+        with self.connect(write=True) as conn:
+            self.owned(conn, session_id, owner)
+            return bool(conn.execute(
+                """UPDATE widget_turns SET first_visible_ms=? WHERE session_id=? AND id=?
+                   AND first_visible_ms IS NULL AND status='complete'""",
+                (milliseconds, session_id, turn_id),
+            ).rowcount)
+
+    def advance(self, turn_id, stage):
+        with self.connect(write=bool(stage)) as conn:
+            if stage:
+                return bool(conn.execute(
+                    """UPDATE widget_turns SET stage = ? WHERE id = ? AND status = 'processing'""",
+                    (stage, turn_id),
+                ).rowcount)
+            return conn.execute("SELECT 1 FROM widget_turns WHERE id = ? AND status = 'processing'",
+                                (turn_id,)).fetchone() is not None
+
+    def cancel(self, session_id, owner, turn_id):
+        with self.connect(write=True) as conn:
+            self.owned(conn, session_id, owner)
+            conn.execute(
+                """UPDATE widget_turns SET status='failed', failure_code='cancelled'
+                   WHERE session_id=? AND id=? AND status IN ('queued','processing')
+                   AND COALESCE(stage,'') != 'committing'""", (session_id, turn_id))
+            row = conn.execute("SELECT * FROM widget_turns WHERE session_id=? AND id=?",
+                               (session_id, turn_id)).fetchone()
+            if not row:
+                raise HTTPException(404, "not_found")
+            return dict(row)
 
     @contextmanager
     def connect(self, *, write: bool = False):
@@ -105,8 +142,11 @@ class SessionStore:
             self.owned(conn, session_id, owner_hash)
             self.require_idle(conn, session_id)
             conn.execute(
-                "UPDATE widget_sessions SET page_key = COALESCE(?, page_key), language = COALESCE(?, language) WHERE id = ?",
-                (page_key, language, session_id),
+                """UPDATE widget_sessions SET page_key = COALESCE(?, page_key), language = COALESCE(?, language),
+                   history = CASE WHEN page_key != ? THEN '[]' ELSE history END,
+                   diagnostic_turns = CASE WHEN page_key != ? THEN 0 ELSE diagnostic_turns END,
+                   diagnostic_notes = CASE WHEN page_key != ? THEN '[]' ELSE diagnostic_notes END WHERE id = ?""",
+                (page_key, language, page_key, page_key, page_key, session_id),
             )
             return self.owned(conn, session_id, owner_hash)
 
@@ -184,6 +224,55 @@ class SessionStore:
                 """UPDATE widget_turns SET status = 'processing'
                    WHERE id = ? AND status = 'queued' AND created_at >= ?""",
                 (turn_id, time.time() - TURN_TIMEOUT),
+            ).rowcount)
+
+    def recent_citations(self, session_id: str, page_key: str) -> list[dict]:
+        """Only successful public citations in this conversation, newest first."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT page_key, answer FROM widget_turns WHERE session_id = ? AND status = 'complete' "
+                "ORDER BY rowid DESC LIMIT 4", (session_id,),
+            ).fetchall()
+        citations = {}
+        for row in rows:
+            record = json.loads(row["answer"])
+            if row["page_key"] != page_key or record.get("policy") != "allow":
+                break
+            if record["answer"]["kind"] != "cited_answer":
+                continue
+            for item in record["answer"]["citations"]:
+                citations.setdefault(item["sourceUrl"], item)
+        return list(citations.values())[:6]
+
+    def safety_history(self, session_id: str) -> list[dict[str, str]]:
+        """Last four completed turns for this owned session, independent of RAG resets."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT question, answer FROM widget_turns WHERE session_id = ? AND status = 'complete' "
+                "ORDER BY rowid DESC LIMIT 4", (session_id,),
+            ).fetchall()
+        recent = []
+        for row in reversed(rows):
+            record = json.loads(row["answer"])
+            label = record.get("policy")
+            if not label or label == "reset":
+                recent.clear()
+                continue
+            if label == "allow" and row["question"]:
+                recent.append({"role": "user", "content": row["question"]})
+                recent.append({"role": "assistant", "content": record["answer"]["text"][:400]})
+            else:
+                # Never reconstruct an incident report or denied request.
+                recent.append({"role": "assistant", "content": "[previous policy: " + label + "]"})
+        return recent
+
+    def approve_question(self, turn_id: str, session_id: str, question: str) -> bool:
+        """Make screened text available to the widget while retrieval runs."""
+        with self.connect(write=True) as conn:
+            return bool(conn.execute(
+                "UPDATE widget_turns SET question = ? WHERE id = ? AND session_id = ? "
+                "AND status = 'processing' AND question = ''",
+                (question, turn_id, session_id),
             ).rowcount)
 
     def finish(

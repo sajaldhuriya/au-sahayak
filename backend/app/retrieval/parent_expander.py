@@ -1,12 +1,15 @@
 import json
 import re
 import sqlite3
+from functools import lru_cache
+from contextlib import closing
+from app.retrieval.calibration import matching_pages
 from pathlib import Path
 from time import perf_counter
 from typing import Dict, List, Optional
 
 from app.config import settings
-from app.observability import event, ranked, measured
+from app.observability import checkpoint, event, ranked, measured
 from app.retrieval.qdrant_hybrid import HybridSearcher
 from app.retrieval.reranker import CrossEncoderReranker
 from app.schemas import HydratedParent, RetrievalResponse, RetrievedChild, RetrievalTimings
@@ -23,9 +26,28 @@ def account_terms(text: str) -> set[str]:
     return set(re.findall(r"[a-z]+", text.lower())) - ACCOUNT_NAMES_STOP
 
 
+@lru_cache(maxsize=4)
+def _catalog_urls(path, stamp):
+    with closing(sqlite3.connect(path)) as conn:
+        return tuple(row[0] for row in conn.execute(
+            "SELECT DISTINCT base_url FROM parent_chunks WHERE base_url LIKE 'https://%' ORDER BY base_url"))
+
+
 class ParentExpander:
     def __init__(self, parent_db_path: Path = settings.PARENT_DB_PATH):
         self.parent_db_path = parent_db_path
+
+    def named_pages(self, query):
+        path = self.parent_db_path
+        if not path.is_file():
+            return []
+        try:
+            wal = Path(str(path) + "-wal")
+            stamp = (path.stat().st_mtime_ns, wal.stat().st_mtime_ns if wal.exists() else 0)
+            return matching_pages(query, _catalog_urls(path, stamp))
+        except (OSError, sqlite3.Error, ValueError):
+            event("retrieval.catalog", "unavailable")
+            return []
 
     def hydrate(
         self,
@@ -156,19 +178,45 @@ class AUBankRetriever:
         original_query: str | None = None,
     ) -> RetrievalResponse:
         start = perf_counter()
+        targets = self.expander.named_pages(query) if isinstance(self.expander, ParentExpander) else []
         children = self.searcher.search(
             query=query,
             current_url=current_url,
             category=category,
             top_k=settings.RRF_TOP_K,
+            **({"target_urls": targets} if targets else {}),
         )
+        if original_query and original_query.casefold().strip() != query.casefold().strip():
+            # Score both lexical variants. Keep the original for spelling, numbers
+            # and negations that a rewrite may have dropped.
+            alternate = self.searcher.search(query=original_query, current_url=current_url,
+                                             category=category, top_k=settings.RRF_TOP_K)
+            by_id = {c.point_id: c for c in children}
+            for child in alternate:
+                by_id.setdefault(child.point_id, child)
+            children = list(by_id.values())
         searched = perf_counter()
         ranked("hybrid", children)
+        # The English cross-encoder scores the standalone query. Appending
+        # another language here reduced recall on multilingual validation.
+        checkpoint()
         reranked = measured("rerank", self.reranker.rerank, query, children)
+        checkpoint()
         reranked_at = perf_counter()
         event("reranker", "active" if self.reranker.enabled and children else "skipped")
         ranked("reranked", reranked)
-        parents = measured("hydrate", self.expander.hydrate, reranked, top_n)
+        parents = measured("hydrate", self.expander.hydrate, reranked,
+                           max(top_n, len(reranked)) if targets else top_n)
+        if targets:
+            # Reserve space for each named page without overriding confidence or
+            # excluding PDFs and other evidence from the global search.
+            groups = [[p for p in parents if p.base_url.rstrip("/") == url
+                       and p.score >= settings.RETRIEVAL_CONFIDENCE_THRESHOLD] for url in targets]
+            preferred = [group[i] for i in range(2) for group in groups if i < len(group)]
+            ids = {p.parent_id for p in preferred}
+            parents = (preferred + [p for p in parents if p.parent_id not in ids])[:top_n]
+            event("retrieval.product_scope", "matched" if preferred else "weak",
+                  count=len(targets), selected=len(preferred))
         # Exact account labels in official PDF tables complement semantic retrieval of individual rows.
         schedule = self.expander.matching_schedule_columns(query)
         overview_query = f"{original_query} {query}" if original_query and original_query != query else query
@@ -182,6 +230,11 @@ class AUBankRetriever:
             ordered.extend(parent for parent in parents if parent.parent_id not in direct_ids)
             parents = ordered[:top_n]
 
+        ranks = {}
+        for position, child in enumerate(children, 1):
+            ranks.setdefault(child.parent_id, position)
+        for parent in parents:
+            parent.hybrid_rank = ranks.get(parent.parent_id)
         ranked("parents", parents)
         return RetrievalResponse(
             query=query,

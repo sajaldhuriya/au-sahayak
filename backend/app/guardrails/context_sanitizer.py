@@ -69,17 +69,77 @@ def select_relevant_sections(text: str, query: str) -> str:
         heading_terms = tokens(heading) if heading.startswith("#") and body else set()
         return sum((2 if term in heading_terms else 1) / frequency[term] for term in matches[index])
 
-    ranked = [sections[index] for index in sorted(range(len(sections)), key=relevance, reverse=True)]
-    return "\n\n".join(section[:1100] for section in ranked[:5])
+    # Preserve row headings and nearby qualifications together. Never move a
+    # footnote from an unrelated section above the selected answer.
+    priority = sorted(range(len(sections)), key=relevance, reverse=True)
+    chosen = []
+    remaining = 2200
+    for i in priority:
+        if len(chosen) >= 5 or remaining < 50:
+            break
+        section = sections[i]
+        if section in chosen:
+            continue
+        if len(section) > remaining:
+            if chosen:
+                continue
+            lines = section.splitlines()
+            if len(lines) > 1:
+                heading = lines[0][:180]
+                row = max(lines[1:], key=lambda line: len(tokens(line) & terms))
+                section = heading + "\n" + row
+            if len(section) > remaining:
+                section = section[:remaining].rsplit(" ", 1)[0]
+        chosen.append(section)
+        remaining -= len(section) + 2
+        j = i + 1
+        if j < len(sections) and re.match(
+            r"(?i)^(?:[*†]+|note\b|except\b|effective\b|excluding\b|subject to\b)", sections[j]
+        ) and len(sections[j]) < remaining and sections[j] not in chosen:
+            chosen.append(sections[j])
+            remaining -= len(sections[j]) + 2
+    return "\n\n".join(dict.fromkeys(chosen))
+
+
+def table_context(text: str, query: str, limit: int = 5200) -> str:
+    """Preserve complete labeled rows, including short values, in original order."""
+    text = PAGE_LABEL_RE.sub("", text).strip()
+    if len(text) <= limit:
+        return text
+    terms = set(re.findall(r"\w{3,}", query.casefold()))
+    rows = []
+    headings = {}
+    for block in re.split(r"(?m)(?=^#{1,6}\s+)", text):
+        if not block.strip():
+            continue
+        title, _, body = block.strip().partition("\n")
+        level = len(title) - len(title.lstrip("#"))
+        if level:
+            headings = {k: v for k, v in headings.items() if k < level}
+            headings[level] = title
+        if not body.strip():
+            continue
+        row = "\n".join([*headings.values(), body.strip()])
+        score = sum(2 * (t in title.casefold()) + (t in body.casefold()) for t in terms)
+        rows.append((score, row))
+    picks = []
+    for index in sorted(range(len(rows)), key=lambda i: -rows[i][0]):
+        row = rows[index][1]
+        if len(row) + 2 <= limit:
+            picks.append(index)
+            limit -= len(row) + 2
+    return "\n\n".join(rows[i][1] for i in sorted(picks))
 
 
 def sanitize_retrieved_parents(parents: List[HydratedParent], query: str = "") -> List[HydratedParent]:
     sanitized: List[HydratedParent] = []
     for p in parents:
+        structured = ".pdf" in p.url.casefold() and len(re.findall(r"(?m)^##+\s+", p.full_text)) >= 2
+        body = table_context(p.full_text, query) if structured else select_relevant_sections(p.full_text, query)
         copy_item = p.model_copy(
             update={
-                "full_text": clean_context_text(select_relevant_sections(p.full_text, query), max_chars=2200),
-                "matched_child_text": clean_context_text(p.matched_child_text, max_chars=800),
+                "full_text": clean_context_text(body, max_chars=5200 if structured else 2200),
+                "matched_child_text": "" if structured else clean_context_text(p.matched_child_text, max_chars=800),
             }
         )
         sanitized.append(copy_item)
@@ -95,7 +155,7 @@ def sanitize_web_hits(hits: List[WebSearchHit]) -> List[WebSearchHit]:
             h.model_copy(
                 update={
                     "title": clean_context_text(h.title, max_chars=200),
-                "snippet": clean_context_text(h.snippet, max_chars=3000),
+                    "snippet": clean_context_text(h.snippet, max_chars=5200),
                 }
             )
         )

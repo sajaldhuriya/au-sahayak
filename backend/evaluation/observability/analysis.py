@@ -38,7 +38,12 @@ def analyze(turn):
             if not any(s.stage == "result." + e.stage[5:] for s in events):
                 missing.append(e.stage + ".outcome")
     amounts = [e.details.get("estimated_usd") for e in usage]
+    routes = Counter(e.outcome for e in events if e.stage == "provider.route")
     return dict(trace_id=turn.trace_id, case_id=turn.case_id, spans=len(spans), llm_calls=len(calls),
+                attempts=dict(Counter(e.details.get("model", "unknown") for e in calls)),
+                fallback_attempts=routes["fallback"], provider_unavailable=bool(routes["unavailable"]),
+                cache_eligible=any(e.stage=="cache.eligibility" and e.outcome=="eligible" for e in events),
+                cache_used=any(e.stage=="response" and e.details.get("cache_used") for e in events),
                 elapsed_ms=roots[0].duration_ms if roots else None,
                 known_input_tokens=sum(e.details.get("input_tokens", 0) for e in usage),
                 known_output_tokens=sum(e.details.get("output_tokens", 0) for e in usage),
@@ -102,6 +107,17 @@ def report(paths, folder):
         summary["latency_ms"] = {f"p{p}": durations[ceil(len(durations)*p/100)-1] for p in (50, 95, 99)}
     summary["totals"] = {k:sum(s[k] for s in summaries) for k in (
         "llm_calls", "known_input_tokens", "known_output_tokens", "usage_unknown", "tool_calls")}
+    attempts = Counter()
+    for s in summaries:
+        attempts.update(s["attempts"])
+    routed = [s for s in summaries if s["llm_calls"] or s["provider_unavailable"]]
+    eligible = [s for s in summaries if s["cache_eligible"]]
+    summary["provider"] = dict(attempts=dict(attempts), turns=len(routed),
+        fallbacks=sum(s["fallback_attempts"] for s in routed),
+        unavailable_rate=sum(s["provider_unavailable"] for s in routed)/len(routed) if routed else None,
+        estimated_token_usd=sum(s["estimated_token_usd"] for s in routed)
+        if routed and all(s["estimated_token_usd"] is not None for s in routed) else None)
+    summary["cache"] = dict(eligible=len(eligible), hits=sum(s["cache_used"] for s in eligible))
     summary["turns_with_failed_spans"] = sum(any(":" in key and not key.startswith(("writer:", "web_search:"))
                                              for key in row["observations"]) for row in summaries)
     write_json(folder / "summary.json", summary)

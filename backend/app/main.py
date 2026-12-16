@@ -8,6 +8,8 @@ from app.api.chat_routes import SessionStore
 from app.api.telemetry_routes import TelemetryStore
 from app.cache.semantic_cache import SemanticCache
 from app.config import settings
+from app.deepseek_live import LiveSettings
+from app.trace_export import configure_tracing
 from app.graph.workflow import AUSahayakWorkflow
 from app.ingestion.embedder import HybridEmbedder
 from app.ingestion.qdrant_sync import QdrantSync
@@ -19,11 +21,34 @@ from app.support.known_issues_kb import KnownIssuesKBPromoter
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_tracing()
+    live_client = LiveSettings().client()
+    try:
+        _initialize_services(app, live_client)
+        from app.ingestion.refresh import RefreshManager
+        app.state.refresh = RefreshManager(app.state.semantic_cache.db_path)
+        app.state.refresh.start_scheduler()
+        yield
+    finally:
+        if hasattr(app.state, "refresh"):
+            app.state.refresh.close()
+        from app.retrieval.official_browser import close_reader
+        close_reader()
+        if live_client is not None:
+            live_client.close()
+
+
+def _initialize_services(app: FastAPI, live_client):
     retriever = AUBankRetriever()
     dense_model = retriever.searcher.dense_model
 
     cluster_manager = TicketClusterManager(dense_model=dense_model)
-    workflow = AUSahayakWorkflow(retriever=retriever, cluster_manager=cluster_manager)
+    workflow = AUSahayakWorkflow(retriever=retriever, cluster_manager=cluster_manager, live_client=live_client)
+    # Keep the browser out of standalone graphs and evaluation runs.
+    from app.retrieval.official_browser import SitemapRanker
+    workflow.nodes.web_fallback.page_selector = workflow.nodes._generate
+    workflow.nodes.web_fallback.ranker = SitemapRanker(dense_model)
+    app.state.live_trial = live_client is not None
     semantic_cache = SemanticCache(dense_model=dense_model)
     sessions = SessionStore()
     telemetry = TelemetryStore()
@@ -41,7 +66,6 @@ async def lifespan(app: FastAPI):
     app.state.sessions = sessions
     app.state.telemetry = telemetry
     app.state.kb_promoter = kb_promoter
-    yield
 
 
 app = FastAPI(
@@ -65,7 +89,8 @@ app.include_router(telemetry_router)
 
 @app.get("/health", tags=["System"], responses={503: {"description": "Qdrant collection unavailable"}})
 def health_check(request: Request, response: Response):
-    searcher = request.app.state.workflow.nodes.retriever.searcher
+    nodes = request.app.state.workflow.nodes
+    searcher = nodes.retriever.searcher
     try:
         qdrant_available = searcher.client.collection_exists(searcher.collection_name)
     except ApiException:
@@ -73,10 +98,17 @@ def health_check(request: Request, response: Response):
     if not qdrant_available:
         response.status_code = 503
 
+    ranker = getattr(getattr(nodes, "web_fallback", None), "ranker", None)
     return {
+        "sitemap_index": getattr(ranker, "status", "disabled"),
+        "sitemap_pages": getattr(ranker, "count", 0),
         "status": "ok" if qdrant_available else "unavailable",
         "collection": searcher.collection_name,
+        "parent_store": settings.PARENT_DB_PATH.parent.name,
+        "cache_store": settings.CACHE_DB_PATH.parent.name,
         "qdrant_available": qdrant_available,
-        "llm_configured": bool(getattr(settings, "GROQ_API_KEY", None)),
-        "web_search_configured": DDGS is not None,
+        "llm_provider": getattr(nodes, "provider", "groq"),
+        "llm_configured": bool(getattr(nodes, "llm", None)),
+        "llm_route": nodes.model_route() if hasattr(nodes, "model_route") else "unknown",
+        "web_search_configured": DDGS is not None or bool(getattr(getattr(nodes, "web_fallback", None), "page_selector", None)),
     }

@@ -26,13 +26,42 @@ _META = set(("error intent rewritten clarification model provider source digest 
              "rank point parent fusion rerank score page threshold count cache_used citations reason "
              "input_tokens output_tokens cached_tokens estimated_usd prompt_version scope boost "
              "status_code tool_calls original_chars removed_chars page_match selected revision "
-             "sensitive split kind retry_count").split())
+             "sensitive split kind retry_count retry_after_s client_init_ms connection_reused "
+             "connect_ms tls_ms headers_ms ttft_ms after_send_ms stream_ms parse_ms request_ms "
+             "router_chars translated expected_ids returned_ids page_url generation_ms review_ms "
+             "retrieval_ms safety_ms web_ms llm_calls missing_usage total_ms first_token_ms "
+             "first_visible_ms rejected_ids").split())
 _TOKEN = re.compile(r"^[\w.,:/+-]{1,160}$")
 _PRIVATE = re.compile(
     r"(?i)\b(?:otp|cvv|m?pin|password|passcode|secret|api[_ -]?key|bearer)\b[\s:=]+(?:is\s+)?[^\s,;]+"
     r"|[\w.+-]+@[\w.-]+|(?:\d[ -]?){10,}|(?:gsk_|sk-|ghp_|github_pat_)[\w-]+"
     r"|\b[a-z]{5}\d{4}[a-z]\b"
 )
+
+
+class TurnCancelled(Exception):
+    pass
+
+
+_widget_turn = ContextVar("widget_turn", default=None)
+
+
+@contextmanager
+def track_turn(store, turn_id):
+    token = _widget_turn.set((store, turn_id))
+    try:
+        checkpoint("understanding")
+        yield
+    finally:
+        _widget_turn.reset(token)
+
+
+def checkpoint(stage=None):
+    active = _widget_turn.get()
+    if active:
+        store, turn_id = active
+        if not store.advance(turn_id, stage):
+            raise TurnCancelled()
 
 
 def fingerprint(value):
@@ -108,6 +137,38 @@ def capture(stage, **content):
         event(stage, _content=content)
 
 
+def turn_metrics():
+    """Stage timings can overlap. Provider first token is distinct from browser paint."""
+    active = _active.get()
+    if not active:
+        return {}
+    trace, start = active
+    events = list(trace.events)
+    calls = [e for e in events if e.stage.startswith("llm.")]
+    usage_rows = [e for e in events if e.stage == "usage"]
+    def elapsed(*names):
+        return round(sum(e.duration_ms or 0 for e in events if e.stage in names), 1)
+
+    metrics = {
+        "total_ms": round((perf_counter() - start) * 1000, 1),
+        "llm_calls": len(calls),
+        "missing_usage": sum(not any(u.parent_span_id == c.span_id and u.details.get("input_tokens")
+                                     is not None for u in usage_rows) for c in calls),
+        "safety_ms": elapsed("llm.safety"),
+        "retrieval_ms": elapsed("node.retrieve_and_sanitize"),
+        "generation_ms": elapsed("llm.grounded", "llm.generate"),
+        "review_ms": elapsed("llm.verify_claims", "llm.verify_requests"),
+        "web_ms": elapsed("web_search"),
+    }
+    for key in ("input_tokens", "output_tokens", "cached_tokens"):
+        metrics[key] = sum(u.details.get(key) or 0 for u in usage_rows)
+    first = next((e.details["ttft_ms"] for e in events if e.stage == "deepseek.timing"
+                  and e.details.get("ttft_ms") is not None), None)
+    if first is not None:
+        metrics["first_token_ms"] = first
+    return metrics
+
+
 def _export(trace):
     if os.getenv("AU_TRACE_EXPORT") not in ("otel", "logfire"):
         return
@@ -132,7 +193,10 @@ def turn_trace(turn_id, *, synthetic_case=None, folder=None):
     root = _parent.set(None)
     try:
         with span("turn"):
-            yield trace
+            try:
+                yield trace
+            finally:
+                event("turn.summary", **turn_metrics())
     finally:
         _active.reset(token)
         _parent.reset(root)
@@ -158,6 +222,9 @@ def span(stage, **details):
     outcome = "complete"
     try:
         yield
+    except TurnCancelled:
+        outcome = "cancelled"
+        raise
     except BaseException as exc:
         outcome = "failed"
         details["error"] = type(exc).__name__
@@ -180,7 +247,8 @@ def usage(model, data):
         data = data or {}
         inp = data.get("input_tokens", data.get("prompt_tokens"))
         out = data.get("output_tokens", data.get("completion_tokens"))
-        cached = ((data.get("input_token_details") or {}).get("cache_read")
+        cached = (data.get("prompt_cache_hit_tokens")
+                  or (data.get("input_token_details") or {}).get("cache_read")
                   or (data.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
         if not all(type(x) is int and x >= 0 for x in (inp, out, cached)) or cached > inp:
             raise ValueError()
@@ -194,7 +262,7 @@ def usage(model, data):
         event("usage", "unknown", model=model)
 
 
-def model_call(role, runnable, messages):
+def model_call(role, runnable, messages, *, model_name=None):
     if not _active.get():
         return runnable.invoke(messages)
     from langchain_core.callbacks import BaseCallbackHandler
@@ -209,8 +277,9 @@ def model_call(role, runnable, messages):
             self.tokens = getattr(msg, "usage_metadata", None) or msg.response_metadata.get("token_usage")
 
     meter = Meter()
-    model = settings.LLM_MODEL_NAME
-    with span("llm." + role, model=model, provider="groq",
+    model = model_name or settings.LLM_MODEL_NAME
+    provider = getattr(runnable, "provider", "groq")
+    with span("llm." + role, model=model, provider=provider,
               prompt_version=fingerprint(messages[0][1])):
         capture("llm.input", system=messages[0][1], user=messages[-1][1])
         try:
@@ -219,7 +288,8 @@ def model_call(role, runnable, messages):
             else:
                 result = runnable.invoke(messages)
         finally:
-            usage(model, meter.tokens)
+            if provider != "deepseek":
+                usage(model, meter.tokens)
         if synthetic():
             try:
                 output = result.model_dump() if isinstance(result, BaseModel) else result

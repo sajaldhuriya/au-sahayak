@@ -1,5 +1,5 @@
 ﻿import {useEffect, useRef, useState} from 'react';
-import {ChatApiError, clearSession, createSession, listTurns, pollTurn, restoreSession, submitTurn, synchronize} from '../clients/api';
+import {cancelTurn, ChatApiError, clearSession, createSession, listTurns, pollTurn, recordPaint, restoreSession, submitTurn, synchronize} from '../clients/api';
 import type {Session} from '../clients/api';
 import type {Language, Turn, TurnInput} from './types';
 
@@ -28,15 +28,67 @@ export function useChatSession(pageKey: string, open: boolean) {
   const [language, setLanguage] = useState<Language>('hinglish');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [pending, setPending] = useState<string>();
+  const [preview, setPreview] = useState('');
+  const [stopping, setStopping] = useState(false);
+  const activeTurn = useRef<string | undefined>(undefined);
+  const timing = useRef<{start: number; id?: string} | undefined>(undefined);
+  useEffect(() => {
+    const sample = timing.current;
+    const current = session.current;
+    if (!sample || !current) return;
+    if (!open || document.hidden) { timing.current = undefined; return; }
+    const turn = turns.find(item => item.id === sample.id);
+    if (!turn || (!turn.answer && !preview)) return;
+    // Two animation frames approximate the first paint after React commits answer text.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        if (timing.current !== sample) return;
+        timing.current = undefined;
+        const ms = Math.round(performance.now() - sample.start);
+        if (document.hidden || ms > 300000) return;
+        setTurns(items => items.map(item => item.id === turn.id ? {...item, firstVisibleMs: ms} : item));
+        void recordPaint(current, turn.id, ms).catch(() => undefined);
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [turns, preview, open]);
+  function progress(stage: string, verified?: string) {
+    setPending(stage);
+    if (verified) setPreview(text => text + verified);
+  }
+
+  async function stop() {
+    const id = activeTurn.current;
+    if (!session.current || !id || stopping) return;
+    setStopping(true);
+    try {
+      await cancelTurn(session.current, id);
+    } catch {
+      if (activeTurn.current === id) {
+        setStopping(false);
+        setIssue({text: 'Could not stop this request. Please try again.'});
+      }
+    }
+  }
   const [issue, setIssue] = useState<Issue>();
 
   function updateTurn(turn: Turn) {
+    if (timing.current) timing.current.id = turn.id;
+    if (turn.status === 'failed') timing.current = undefined;
     setTurns(previous => previous.some(item => item.id === turn.id)
-      ? previous.map(item => item.id === turn.id ? turn : item) : [...previous, turn]);
-    if (turn.status === 'queued' || turn.status === 'processing') setPending(turn.status);
+      ? previous.map(item => item.id === turn.id
+        ? {...turn, firstVisibleMs: turn.firstVisibleMs ?? item.firstVisibleMs} : item) : [...previous, turn]);
+    if (turn.status === 'queued' || turn.status === 'processing') {
+      activeTurn.current = turn.id;
+      setPending(turn.status);
+    } else {
+      activeTurn.current = undefined;
+      setPreview('');
+    }
   }
 
   function forget() {
+    timing.current = undefined;
     session.current = null;
     sessionStorage.removeItem(storageKey);
     setTurns([]);
@@ -65,6 +117,9 @@ export function useChatSession(pageKey: string, open: boolean) {
         setIssue({text: description(error), retry});
       }
     } finally {
+      activeTurn.current = undefined;
+      setStopping(false);
+      setPreview('');
       setPending(undefined);
       busy.current = false;
     }
@@ -79,7 +134,7 @@ export function useChatSession(pageKey: string, open: boolean) {
       const restored = await listTurns(session.current);
       setTurns(restored);
       const active = restored.find(turn => turn.status === 'queued' || turn.status === 'processing');
-      if (active) await pollTurn(session.current, active, updateTurn);
+      if (active) await pollTurn(session.current, active, updateTurn, 0, progress);
       await attach(session.current.language);
     }, restore);
   }
@@ -98,9 +153,10 @@ export function useChatSession(pageKey: string, open: boolean) {
           turn.answer.whyThisAnswer.intent === 'faq_inquiry')?.id
       : undefined);
     void perform(async () => {
+      timing.current = open && !document.hidden ? {start: performance.now()} : undefined;
       const current = await attach(language);
-      const turn = await submitTurn(current, pageKey, input, key, updateTurn, previous);
-      if (turn.status === 'failed') {
+      const turn = await submitTurn(current, pageKey, input, key, updateTurn, previous, progress);
+      if (turn.status === 'failed' && turn.failureCode !== 'cancelled') {
         setIssue({text: 'This turn failed. You can send the question again from the composer.'});
       }
     }, () => send(input, key, previous));
@@ -123,5 +179,6 @@ export function useChatSession(pageKey: string, open: boolean) {
     }, clear);
   }
 
-  return {language, turns, pending, issue, send, changeLanguage, clear};
+  return {language, turns, pending, issue, send, changeLanguage, clear, preview, stopping, stop,
+    canStop: !!activeTurn.current && pending !== 'committing' && pending !== 'verified'};
 }

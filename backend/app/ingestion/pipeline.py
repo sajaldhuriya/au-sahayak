@@ -2,8 +2,11 @@ import argparse
 import json
 import logging
 import time
+from pathlib import Path
 
-from app.ingestion.chunker import StructureChunker
+from app.cache.semantic_cache import SemanticCache
+from app.config import settings
+from app.ingestion.chunker import StructureChunker, audit_coverage
 from app.ingestion.delta_detector import DeltaDetector
 from app.ingestion.embedder import HybridEmbedder
 from app.ingestion.qdrant_sync import QdrantSync
@@ -13,19 +16,28 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger(__name__)
 
 
-def run_ingestion_pipeline(full_rebuild: bool = False) -> IngestionStats:
+def run_ingestion_pipeline(full_rebuild: bool = False, *, cache_path: Path | None = None,
+                           progress=None) -> IngestionStats:
     t_pipeline_start = time.perf_counter()
     timings: dict[str, float] = {}
 
     detector = DeltaDetector()
+    cache_path = cache_path or settings.CACHE_DB_PATH
 
     t0 = time.perf_counter()
     logger.info("Loading and deduplicating dataset...")
     with detector.write_transaction() as connection:
-        total_raw, deduped_records = detector.load_and_dedup()
+        total_raw, deduped_records = detector.load_and_dedup(progress=progress) if progress else detector.load_and_dedup()
         delta = detector.detect_changes(
             deduped_records, full_rebuild=full_rebuild, connection=connection
         )
+        if progress:
+            from app.ingestion.refresh import repair_missing
+            if not total_raw or not settings.RAW_JSON_PATH.is_file():
+                raise RuntimeError("Missing refresh inputs")
+            repair_missing(connection, deduped_records, delta, progress)
+            progress(stage="Comparing records", unchanged=delta.unchanged_count,
+                     changed=len(delta.to_upsert), removed=len(delta.deleted_record_ids))
         timings["load_and_delta_s"] = round(time.perf_counter() - t0, 2)
 
         logger.info(
@@ -41,6 +53,19 @@ def run_ingestion_pipeline(full_rebuild: bool = False) -> IngestionStats:
         # An unchanged corpus needs no models when the collection already exists.
         collection_exists = qdrant.client.collection_exists(qdrant.collection_name)
         if collection_exists and not delta.to_upsert and not delta.deleted_record_ids:
+            # Recover a crash between the ingestion commit and cache activation.
+            # A partial (rolled-back) update has no matching commit receipt.
+            pending = SemanticCache.pending_refresh(cache_path)
+            if pending:
+                has_receipt = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cache_publication'"
+                ).fetchone() and connection.execute(
+                    "SELECT 1 FROM cache_publication WHERE id=1 AND token=?", (pending,)
+                ).fetchone()
+                if not has_receipt:
+                    raise RuntimeError("Incomplete index update. Retry the failed ingestion or use --full-rebuild.")
+                SemanticCache.finish_refresh(cache_path, pending)
+            audit_coverage(deduped_records, settings.PARENT_DB_PATH)
             return IngestionStats(
                 total_raw=total_raw,
                 total_deduped=delta.total_deduped,
@@ -56,9 +81,11 @@ def run_ingestion_pipeline(full_rebuild: bool = False) -> IngestionStats:
         if not collection_exists and delta.unchanged_count:
             raise RuntimeError("Qdrant collection is missing. Rebuild the index with --full-rebuild.")
 
+        if progress:
+            progress(stage="Preparing changed content")
         chunker = StructureChunker()
         embedder = HybridEmbedder()
-        qdrant.ensure_collection(dense_dim=embedder.dense_dim)
+        chunker.use_encoder(getattr(embedder, "dense_model", None))
         timings["init_models_and_qdrant_s"] = round(time.perf_counter() - t0, 2)
 
         t0 = time.perf_counter()
@@ -73,10 +100,20 @@ def run_ingestion_pipeline(full_rebuild: bool = False) -> IngestionStats:
         )
 
         t0 = time.perf_counter()
-        embedded_chunks = embedder.embed_chunks(children, batch_size=16)
+        if progress:
+            from app.ingestion.refresh import embed_pending
+            embedded_chunks = embed_pending(embedder, children, qdrant, progress)
+            progress(stage="Updating index")
+        else:
+            embedded_chunks = embedder.embed_chunks(children, batch_size=16)
         timings["embedding_s"] = round(time.perf_counter() - t0, 2)
 
         t0 = time.perf_counter()
+        # Preparation failures leave the previous index and cache untouched.
+        # After this boundary Qdrant and SQLite can be temporarily inconsistent.
+        # Leave the cache disabled on any error until a successful retry.
+        pending = SemanticCache.begin_refresh(cache_path)
+        qdrant.ensure_collection(dense_dim=embedder.dense_dim)
         upserted_points = qdrant.upsert_chunks(embedded_chunks)
         timings["qdrant_upsert_s"] = round(time.perf_counter() - t0, 2)
 
@@ -91,6 +128,11 @@ def run_ingestion_pipeline(full_rebuild: bool = False) -> IngestionStats:
         records_to_clear = [r.record_id for r in delta.to_upsert] + delta.deleted_record_ids
         chunker.sync_parent_db(parents, records_to_clear)
         detector.mark_committed(record_point_map, delta.deleted_record_ids, connection=connection)
+        connection.execute("CREATE TABLE IF NOT EXISTS cache_publication "
+                           "(id INTEGER PRIMARY KEY, token TEXT NOT NULL)")
+        connection.execute("INSERT OR REPLACE INTO cache_publication VALUES (1, ?)", (pending,))
+    SemanticCache.finish_refresh(cache_path, pending)
+    audit_coverage(deduped_records, chunker.parent_db_path)
     timings["sqlite_commit_s"] = round(time.perf_counter() - t0, 2)
 
     timings["total_wall_s"] = round(time.perf_counter() - t_pipeline_start, 2)

@@ -57,7 +57,7 @@ class KnownIssuesKBPromoter:
 
             full_text = (
                 f"Official AU Support Resolution: {req.approved_title}\n"
-                f"Issue Context: {row[2]}\n"
+                # Private issue descriptions must never become retrieval evidence.
                 f"Verified Resolution: {req.approved_answer}"
             )
 

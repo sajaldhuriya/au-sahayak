@@ -114,3 +114,29 @@ def test_external_export_contains_no_content(tmp_path, monkeypatch):
         with obs.span("llm.sample"):
             obs.capture("text", question="Read me locally")
     assert len(sent) == 2 and "Read me" not in str(sent)
+
+
+def test_logfire_first_token_can_be_added_live(tmp_path, monkeypatch):
+    import sys
+    from app import trace_export as exporter
+    monkeypatch.setattr(exporter.settings, "PROJECT_ROOT", tmp_path)
+    for key in ("AU_TRACE_EXPORT", "AU_TRACE_MODE", "LOGFIRE_TOKEN"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
+    path = tmp_path / ".env"
+    path.write_text("AU_TRACE_EXPORT=logfire\nAU_TRACE_MODE=production\n")
+    exporter.configure_tracing()
+    calls = []
+    def configure(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(config=SimpleNamespace(get_tracer_provider=lambda: SimpleNamespace(get_tracer=lambda name: name)))
+    monkeypatch.setitem(sys.modules, "logfire", SimpleNamespace(configure=configure))
+    exporter._logfire_tracer.cache_clear()
+    try:
+        with pytest.raises(ValueError):
+            exporter._logfire_tracer()
+        path.write_text("LOGFIRE_TOKEN=synthetic\n")
+        assert exporter._logfire_tracer() == "au-sahayak"
+        assert calls[0]["token"] == "synthetic" and calls[0]["local"]
+    finally:
+        exporter._logfire_tracer.cache_clear()

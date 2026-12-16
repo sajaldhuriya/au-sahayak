@@ -1,6 +1,8 @@
 """Extract linked source PDFs without losing the account columns in wide schedules."""
+import hashlib
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -76,28 +78,88 @@ def schedule_columns(page):
     return result
 
 
+class PDFRecords(list):
+    """Page audit stays attached even when no record could be extracted."""
+    def __init__(self):
+        super().__init__()
+        self.audit = []
+
+
+def scan_text(page):
+    tessdata = os.getenv("TESSDATA_PREFIX") or str(Path(__file__).resolve().parents[3] / "data/tessdata")
+    if not tessdata or not (Path(tessdata) / "eng.traineddata").is_file():
+        return ""
+    if page.rect.get_area() * (180 / 72) ** 2 > 12_000_000:
+        return ""
+    try:
+        layer = page.get_textpage_ocr(language="eng", dpi=180, full=True, tessdata=tessdata)
+        return page.get_text(textpage=layer, sort=True)
+    except (RuntimeError, ValueError, TypeError, OSError):
+        return ""
+
+
 def extract_pdf(data: bytes, url: str, title: str, category: str) -> list[RawWebRecord]:
-    records = []
+    records = PDFRecords()
+    pages = []
+    scans = 0
     with pymupdf.open(stream=data, filetype="pdf") as document:
-        pages = [(page.number + 1, schedule_columns(page), page.get_text(sort=True)) for page in document]
+        if not document.is_pdf or document.needs_pass or not 0 < len(document) <= 500:
+            raise ValueError("Unsupported, locked or oversized PDF")
+        for page in document:
+            text = page.get_text(sort=True)
+            columns = schedule_columns(page)
+            method = "columns" if columns else "text"
+            if not columns and (len(clean(text)) < 40 or text.count("\ufffd") > len(text) * .02):
+                draft = scan_text(page) if scans < 20 else ""
+                scans += 1
+                if len(clean(draft)) >= 40:
+                    method, text = "ocr_review", draft
+                else:
+                    method = "unreadable"
+            records.audit.append(dict(page=page.number + 1, method=method, chars=len(clean(text))))
+            pages.append((page.number + 1, columns, text))
     # PDF-wide notes belong to the same source, including effective dates and taxes.
-    document_notes = " ".join(
-        match.group() for _, columns, text in pages if not columns
-        for match in re.finditer(r"effective from \d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\s+\d{4}", text, re.I)
-    )
+    dates = {m.group() for _, _, text in pages for m in re.finditer(
+        r"effective from \d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\s+\d{4}", text, re.I)}
+    document_notes = next(iter(dates)) if len(dates) == 1 else ""
     for page_number, columns, text in pages:
+        audit = records.audit[page_number - 1]
+        audit["records"] = 0
+        if audit["method"] == "unreadable":
+            continue
         page_url = f"{url}#page={page_number}"
         for index, (heading, table) in enumerate(columns or [(f"Page {page_number}", text)]):
             if len(clean(table)) < 40:
+                audit["method"] = "incomplete"
                 continue
+            audit["records"] += 1
             body = f"# {heading}\n\n{table.strip()}"
             if document_notes and columns:
                 body += f"\n\n## Schedule notes\n{document_notes}"
+            if columns:
+                for line in text.splitlines():
+                    if re.match(r"(?i)^\s*(?:notes?\s*[:\-]|[*†]|all (?:fees|charges))", line) and re.search(
+                        r"(?i)\b(?:gst|taxes|applicable|except|exclu\w+|inclu\w+)\b", line
+                    ):
+                        body += "\n\nNote: " + clean(line)
             records.append(RawWebRecord(
                 record_id=f"{page_url}&section={index}", url=page_url, category=category,
                 sub_topic=heading, title=f"{heading} | {title}", content_markdown=body,
             ))
     return records
+
+
+def staged_or_download(folder, client, url, *, fallback=None):
+    if not is_au_bank_url(url):
+        raise ValueError("Unofficial document")
+    path = folder / "pdf_cache" / "browser" / (hashlib.sha256(url.encode()).hexdigest() + ".pdf")
+    if path.is_file():
+        info = path.stat()
+        if 0 <= time.time() - info.st_mtime < MAX_AGE and info.st_size <= MAX_BYTES:
+            data = path.read_bytes()
+            if data.startswith(b"%PDF-") and b"%%EOF" in data[-4096:]:
+                return data
+    return (fallback or download)(client, url)
 
 
 def download(client: httpx.Client, url: str) -> bytes:
@@ -114,21 +176,29 @@ def download(client: httpx.Client, url: str) -> bytes:
                 data.extend(chunk)
                 if len(data) > MAX_BYTES:
                     raise ValueError("Source document exceeds the size limit")
-            if not data.startswith(b"%PDF"):
+            if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-4096:]:
                 raise ValueError("The official document did not return a PDF")
             return bytes(data)
     raise ValueError("Too many redirects when fetching the official document")
 
 
-def load_source_documents(corpus_path: Path) -> list[RawWebRecord]:
+def requires_review(records):
+    return not records or any(page["method"] not in {"text", "columns"} or not page["records"]
+                              for page in getattr(records, "audit", []))
+
+
+def load_source_documents(corpus_path: Path, *, progress=None) -> list[RawWebRecord]:
+    from app.ingestion.pdf_queue import prepared_records
+
     manifest = corpus_path.with_name("official_source_documents.json")
-    if not manifest.exists():
-        return []
-    output = []
+    entries = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else []
+    output = list(prepared_records(manifest.parent, {e["url"] for e in entries}, progress=progress))
+    if not entries:
+        return output
     cache_dir = manifest.parent / "pdf_cache"
     cache_dir.mkdir(exist_ok=True)
     with httpx.Client(timeout=20, follow_redirects=False) as client:
-        for entry in json.loads(manifest.read_text(encoding="utf-8")):
+        for entry in entries:
             url = entry["url"]
             if not is_au_bank_url(url):
                 raise ValueError("Unofficial URL in document manifest")
@@ -136,9 +206,9 @@ def load_source_documents(corpus_path: Path) -> list[RawWebRecord]:
             cached = cache_dir / name
             if not cached.exists() or time.time() - cached.stat().st_mtime >= MAX_AGE:
                 try:
-                    fresh = download(client, url)
+                    fresh = staged_or_download(manifest.parent, client, url)
                     parsed = extract_pdf(fresh, url, entry["title"], entry["category"])
-                    if not parsed:
+                    if requires_review(parsed):
                         raise ValueError("No searchable text in the refreshed document")
                     temp = cached.with_suffix(".tmp")
                     temp.write_bytes(fresh)
@@ -149,5 +219,8 @@ def load_source_documents(corpus_path: Path) -> list[RawWebRecord]:
                     if not cached.exists():
                         raise
                     logger.warning("Keeping the last verified AU document snapshot (%s)", type(exc).__name__)
-            output.extend(extract_pdf(cached.read_bytes(), url, entry["title"], entry["category"]))
+            parsed = extract_pdf(cached.read_bytes(), url, entry["title"], entry["category"])
+            if requires_review(parsed):
+                raise ValueError("Pinned PDF requires page review")
+            output.extend(parsed)
     return output

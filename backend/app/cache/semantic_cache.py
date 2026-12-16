@@ -1,7 +1,9 @@
 import json
 import math
+import re
 import sqlite3
 import time
+import unicodedata
 import uuid
 from contextlib import closing
 from functools import lru_cache
@@ -12,6 +14,35 @@ from fastembed import TextEmbedding
 from pydantic import BaseModel
 
 from app.config import settings
+
+
+# Collapse only equivalent question frames. Never remove arbitrary stop words,
+# sort tokens, round amounts or substitute product names. If the rest differs,
+# pay for a fresh retrieval rather than guess which differences matter.
+_FRAMES = (
+    ("procedure", re.compile(r"how (?:do i|can i|to) (.+)")),
+    ("definition", re.compile(r"(?:what is|what's) (.+)")),
+    ("requirements", re.compile(r"(?:what|which) documents (?:do i need|are required) (.+)")),
+)
+_POLITE = re.compile(r"^(?:please|kindly|कृपया|kripya)[, ]+")
+
+
+@lru_cache(maxsize=512)
+def _reuse_key(normalized_query: str) -> tuple[str, str]:
+    """Preserve the ordered question body, including negation and symbols."""
+    text = unicodedata.normalize("NFC", normalized_query).replace("’", "'")
+    text = _POLITE.sub("", text).rstrip("?？। ").strip()
+    proof = re.fullmatch(r"can i use (.+) for kyc|is (.+) an acceptable kyc document", text)
+    if proof:
+        return "kyc_document", proof[1] or proof[2]
+    for frame, pattern in _FRAMES:
+        match = pattern.fullmatch(text)
+        if match:
+            body = match[1]
+            if frame == "procedure":
+                body = re.sub(r"^top up (?=(?:my |a |the )?(?:fastag|wallet)\b)", "recharge ", body)
+            return frame, body
+    return "literal", text
 
 
 def _cosine_sim(a: list[float], b: list[float]) -> float:
@@ -42,15 +73,16 @@ class SemanticCache:
         ttl_seconds: int = 86400,
     ):
         self.db_path = db_path or settings.CACHE_DB_PATH
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.dense_model = dense_model if dense_model is not None else TextEmbedding(model_name=settings.DENSE_MODEL_NAME)
         self._lookup_embedding = lru_cache(maxsize=128)(self._embed)
         self.similarity_threshold = similarity_threshold
         self.ttl_seconds = ttl_seconds
-        self._init_db()
+        self._init_db(self.db_path)
 
-    def _init_db(self) -> None:
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+    @staticmethod
+    def _init_db(path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as conn, conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("""
@@ -69,6 +101,47 @@ class SemanticCache:
             conn.execute("CREATE TABLE IF NOT EXISTS semantic_cache_revision (id INTEGER PRIMARY KEY, revision TEXT NOT NULL)")
             conn.execute("INSERT OR IGNORE INTO semantic_cache_revision VALUES (1, ?)", (uuid.uuid4().hex,))
 
+    @classmethod
+    def begin_refresh(cls, path: Path) -> str:
+        """Fence all processes before the first index write, without loading a model."""
+        cls._init_db(path)
+        pending = "pending-" + uuid.uuid4().hex
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM semantic_cache")
+            conn.execute("UPDATE semantic_cache_revision SET revision = ? WHERE id = 1", (pending,))
+        return pending
+
+    @staticmethod
+    def pending_refresh(path: Path) -> str | None:
+        if not path.is_file():
+            return None
+        with closing(sqlite3.connect(path)) as conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_cache_revision'"
+            ).fetchone():
+                return None
+            row = conn.execute(
+                "SELECT revision FROM semantic_cache_revision WHERE id=1 AND revision LIKE 'pending-%'"
+            ).fetchone()
+            return row[0] if row else None
+
+    @staticmethod
+    def finish_refresh(path: Path, pending: str) -> None:
+        # A newer ingestion may already have started. Only release our own fence.
+        if not pending.startswith("pending-"):
+            raise ValueError("Expected pending cache revision")
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute(
+                "UPDATE semantic_cache_revision SET revision = ? WHERE id = 1 AND revision = ?",
+                (uuid.uuid4().hex, pending),
+            )
+
+    @staticmethod
+    def _available(conn: sqlite3.Connection, revision: str | None) -> bool:
+        current = conn.execute("SELECT revision FROM semantic_cache_revision WHERE id = 1").fetchone()[0]
+        return not current.startswith("pending-") and (revision is None or current == revision)
+
     def revision(self) -> str:
         with closing(sqlite3.connect(self.db_path)) as conn:
             return conn.execute("SELECT revision FROM semantic_cache_revision WHERE id = 1").fetchone()[0]
@@ -82,6 +155,13 @@ class SemanticCache:
         return " ".join(query.casefold().split())
 
     def _embed(self, text: str) -> list[float]:
+        # Embed the same conservative form used by the ordered eligibility
+        # check. Product names, qualifiers, currencies and numbers remain.
+        frame, body = _reuse_key(text)
+        if frame == "kyc_document":
+            text = f"Is {body} accepted for KYC?"
+        elif frame == "procedure":
+            text = f"How do I {body}?"
         return next(self.dense_model.embed([text])).tolist()
 
     def lookup(
@@ -91,9 +171,7 @@ class SemanticCache:
         query_key = self._norm_query(query)
         cutoff = time.time() - self.ttl_seconds
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            if revision is not None and conn.execute(
-                "SELECT revision FROM semantic_cache_revision WHERE id = 1"
-            ).fetchone()[0] != revision:
+            if not self._available(conn, revision):
                 return None
             row = conn.execute("""
                 SELECT cache_id, query_text, answer_text, citations_json, hit_count
@@ -102,19 +180,25 @@ class SemanticCache:
             """, (scope, norm_url, query_key, cutoff)).fetchone()
             similarity = 1.0
             if row is None:
+                key = _reuse_key(query_key)
+                if not key[1]:
+                    return None
                 rows = conn.execute("""
                     SELECT cache_id, query_text, answer_text, citations_json, hit_count, embedding_json
                     FROM semantic_cache WHERE scope = ? AND normalized_url = ? AND created_at >= ?
                     ORDER BY created_at DESC
-                """, (scope, norm_url, cutoff)).fetchall()
-                if not rows:
-                    return None
-                query_vector = self._lookup_embedding(query_key)
-                similarity, row = max(
-                    ((_cosine_sim(query_vector, json.loads(item[5])), item) for item in rows),
-                    key=lambda pair: pair[0],
-                )
-                if similarity < self.similarity_threshold:
+                """, (scope, norm_url, cutoff))
+                query_vector = None
+                similarity = -1.0
+                for candidate in rows:
+                    if _reuse_key(candidate[1]) != key:
+                        continue
+                    if query_vector is None:
+                        query_vector = self._lookup_embedding(query_key)
+                    score = _cosine_sim(query_vector, json.loads(candidate[5]))
+                    if math.isfinite(score) and score > similarity:
+                        similarity, row = score, candidate
+                if row is None or similarity < self.similarity_threshold:
                     return None
             hits = conn.execute("""
                 UPDATE semantic_cache SET hit_count = hit_count + 1 WHERE cache_id = ?
@@ -134,13 +218,17 @@ class SemanticCache:
         query_key = self._norm_query(query)
         if not query_key or not answer.strip():
             return
+        # Snapshot even for callers that don't pass a revision. Recheck under
+        # the write lock so a slow embedding cannot resurrect an old answer.
+        if revision is None:
+            revision = self.revision()
+        if revision.startswith("pending-"):
+            return
         vec = self._embed(query_key)
         now = time.time()
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            if revision is not None and conn.execute(
-                "SELECT revision FROM semantic_cache_revision WHERE id = 1"
-            ).fetchone()[0] != revision:
+            if not self._available(conn, revision):
                 return
             conn.execute("DELETE FROM semantic_cache WHERE created_at < ?", (now - self.ttl_seconds,))
             conn.execute("""
@@ -158,7 +246,9 @@ class SemanticCache:
     def clear(self) -> int:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             removed = conn.execute("DELETE FROM semantic_cache").rowcount
-            conn.execute("UPDATE semantic_cache_revision SET revision = ? WHERE id = 1", (uuid.uuid4().hex,))
+            # A manual clear or staff promotion must not reopen a partial index.
+            conn.execute("UPDATE semantic_cache_revision SET revision = ? "
+                         "WHERE id = 1 AND revision NOT LIKE 'pending-%'", (uuid.uuid4().hex,))
             return removed
 
     def stats(self) -> dict[str, int]:

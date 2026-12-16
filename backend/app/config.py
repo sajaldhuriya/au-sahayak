@@ -14,6 +14,10 @@ class Settings(BaseSettings):
     )
 
     PROJECT_ROOT: Path = _PROJECT_ROOT
+    AU_QUERY_DEBUG: bool = False
+    AU_WEB_INTERACTIVE: bool = False
+    ADMIN_SECRET_KEY: str = ""
+    AU_SCRAPER_PYTHON: Optional[str] = None
 
     # Data & SQLite paths
     RAW_JSON_PATH: Path = _PROJECT_ROOT / "data" / "raw" / "au_bank_rag_clean.json"
@@ -52,11 +56,13 @@ class Settings(BaseSettings):
     PAGE_BOOST_MULTIPLIER: float = 1.35
     ENABLE_RERANKER: bool = True
     RERANKER_MODEL_NAME: str = "Xenova/ms-marco-MiniLM-L-6-v2"
-    FINAL_PARENT_TOP_N: int = 5
+    FINAL_PARENT_TOP_N: int = 6
 
     # LLM & Diagnostic Escalation Gate
     GROQ_API_KEY: Optional[str] = None
     LLM_MODEL_NAME: str = "openai/gpt-oss-120b"
+    # Blank disables failover. Both clients use the same Groq credentials.
+    LLM_FALLBACK_MODEL_NAME: str = "openai/gpt-oss-20b"
     WEB_SEARCH_MODEL_NAME: str = "openai/gpt-oss-20b"
     RETRIEVAL_CONFIDENCE_THRESHOLD: float = 0.25
     MIN_DIAGNOSTIC_TURNS: int = 2

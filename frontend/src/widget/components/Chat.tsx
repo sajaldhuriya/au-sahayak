@@ -1,4 +1,4 @@
-﻿import {useEffect, useRef, useState} from 'react';
+﻿import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {FormEvent, KeyboardEvent as ReactKeyboardEvent} from 'react';
 import type {Citation, Language, PageContext, TraceStep} from '../session/types';
 import {officialUrl} from '../session/types';
@@ -10,27 +10,58 @@ import {CitationDetails} from '../features/CitationDetails';
 type Props = {page: PageContext; open: boolean; mobile: boolean; close: () => void; minimize: () => void;
   initialQuestion: string; launch: () => void};
 
+const liveStages: Record<string, string> = {
+  connecting: 'Connecting to AU Sahayak…', queued: 'Question queued…', processing: 'Working on your question…',
+  safety: 'Checking privacy and safety…', understanding: 'Understanding your question…',
+  retrieving: 'Searching AU Bank documents…', web: 'Checking the official AU website…',
+  drafting: 'Preparing your answer…', verifying: 'Verifying claims against AU sources…',
+  committing: 'Finishing up…', verified: 'Showing verified answer…',
+};
+
 const stageLabels: Record<string, string> = {
   request_policy: 'Request policy', cache: 'Semantic cache', input_guard: 'Input guard',
   classify_turn: 'Intent routing', conversation: 'Conversation reply', hybrid_search: 'Hybrid Qdrant search',
-  rerank: 'Cross-encoder reranking', hydrate: 'SQLite source hydration', web_search: 'Web fallback',
+  rerank: 'Cross-encoder reranking', hydrate: 'SQLite source hydration', web_cache: 'Verified web cache', web_search: 'Web fallback',
   retrieve_and_sanitize: 'Retrieval and sanitization', grounded_answer: 'Grounded answer',
   diagnostic_question: 'Diagnostic question', escalate_ticket: 'Ticket clustering',
 };
 
 const outcomeLabels: Record<string, string> = {
-  groq: 'Groq', local_excerpt: 'Local excerpt', local_prompt: 'Local prompt', no_evidence: 'No verified evidence',
+  challenge: 'AU website requires browser verification', timeout: 'AU website timed out',
+  browser_unavailable: 'Browser or sitemap unavailable', busy: 'Browser is busy',
+  no_candidates: 'No matching AU pages', http_error: 'AU page unavailable',
+  redirect: 'Redirect outside permitted pages', navigation: 'Could not open AU page',
+  empty: 'No readable page content',
+  groq: 'Groq', deepseek: 'DeepSeek', local_excerpt: 'Local excerpt', local_prompt: 'Local prompt', no_evidence: 'No verified evidence',
   local_rules: 'Local routing', classifier_fallback: 'Local fallback routing',
   official_catalog: 'Official AU sources',
 };
 
-function Trace({steps}: {steps: TraceStep[]}) {
+function Trace({steps, metrics, visible}: {steps: TraceStep[]; metrics?: Record<string, number>; visible?: number}) {
   const [expanded, setExpanded] = useState(false);
   return <section className="trace">
     <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>Workflow trace</button>
+    {expanded && metrics && <div>
+      <p><strong>Response timing</strong><br/>
+        {visible != null && <>First visible answer ≈ {visible.toLocaleString()} ms<br/></>}
+        Backend to answer {metrics.total_ms.toLocaleString()} ms<br/>
+        {metrics.first_token_ms != null && <>First provider token {metrics.first_token_ms} ms<br/></>}
+        Generation {metrics.generation_ms} ms · Review {metrics.review_ms} ms
+      </p>
+      <p><strong>{metrics.llm_calls} model calls</strong><br/>
+        {metrics.input_tokens.toLocaleString()} input · {metrics.output_tokens.toLocaleString()} output<br/>
+        {metrics.cached_tokens.toLocaleString()} cached input tokens
+        {metrics.missing_usage > 0 && <><br/>Partial usage · {metrics.missing_usage} unreported</>}
+      </p>
+    </div>}
     {expanded && <ol>{steps.map((step, i) => <li key={i}><strong>{stageLabels[step.stage] ?? step.stage}</strong>
       <span>{outcomeLabels[step.outcome] ?? step.outcome} · {step.elapsedMs} ms
-        {step.count == null ? '' : ' · ' + step.count + ' results'}</span></li>)}</ol>}
+        {step.count == null ? '' : ' · ' + step.count + ' results'}</span>
+      {step.searchQuery && <span style={{overflowWrap: 'anywhere'}}>
+        <strong>{step.stage === 'retrieve_and_sanitize' ? 'Query sent to Qdrant'
+          : ['deepseek', 'groq'].includes(step.outcome) ? 'LLM rewrite' : 'Local search candidate'}</strong>
+        <br/><bdi>{step.searchQuery}</bdi>
+      </span>}</li>)}</ol>}
   </section>;
 }
 
@@ -41,7 +72,8 @@ const welcomeText = {
 };
 
 export function Chat({page, open, close, minimize, initialQuestion, launch, mobile}: Props) {
-  const {language, turns, pending, issue, send, changeLanguage, clear} = useChatSession(page.key, open);
+  const {language, turns, pending, issue, send, changeLanguage, clear, stop, stopping, canStop, preview}
+    = useChatSession(page.key, open);
   const [evidence, setEvidence] = useState<Citation>();
   const [message, setMessage] = useState('');
   const [debug, setDebug] = useState(() => new URLSearchParams(window.location.search).get('debug') === '1');
@@ -50,6 +82,10 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
   const launcherRef = useRef<HTMLButtonElement>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const sourceRef = useRef<HTMLHeadingElement>(null);
+  const origin = useRef<{button: HTMLButtonElement; top: number} | null>(null);
+  const latest = turns.at(-1);
+  const phase = latest?.answer ? 'answer' : preview ? 'preview'
+    : latest?.status === 'failed' ? 'failed' : latest?.question ? 'question' : 'waiting';
   const restoreFocus = useRef(false);
 
   useEffect(() => {
@@ -69,15 +105,37 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
   useEffect(() => {
     if (initialQuestion) setMessage(initialQuestion);
   }, [initialQuestion]);
-  useEffect(() => {
-    if (!logRef.current) return;
-    logRef.current.scrollTop = evidence ? 0 : logRef.current.scrollHeight;
-    if (evidence) sourceRef.current?.focus({preventScroll: true});
-  }, [turns, evidence, pending, issue, open]);
+  useLayoutEffect(() => {
+    const body = logRef.current;
+    if (!open || !body) return;
+    if (evidence) {
+      sourceRef.current?.focus({preventScroll: true});
+      return;
+    }
+    if (origin.current?.button.isConnected) {
+      body.scrollTop = origin.current.top;
+      origin.current.button.focus({preventScroll: true});
+      origin.current = null;
+      return;
+    }
+    origin.current = null;
+    if (!latest) return;
+    // Only move for a new turn or answer, never for timing updates or more text.
+    const target = body.querySelector<HTMLElement>(
+      phase === 'answer' ? '.exchange:last-child .answer-author' :
+      phase === 'preview' ? '[data-preview]' : '.exchange:last-child');
+    if (target && phase !== 'waiting') {
+      body.scrollTop += target.getBoundingClientRect().top - body.getBoundingClientRect().top - 12;
+    } else {
+      body.scrollTop = body.scrollHeight;
+    }
+  }, [latest?.id, phase, open, evidence]);
 
   function onSubmit(event: FormEvent) {
     event.preventDefault();
     if (message.trim() && !pending) {
+      origin.current = null;
+      setEvidence(undefined);
       send(message.trim());
       setMessage('');
     }
@@ -130,11 +188,10 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
           clear();
         }}>Clear</button>
       </div>
-      <div className="chat-body" ref={logRef}>
-        {evidence ? <CitationDetails citation={evidence} headingRef={sourceRef} back={() => {
-          setEvidence(undefined);
-          requestAnimationFrame(() => document.getElementById('source-' + evidence.id)?.focus());
-        }}/> : <>
+      {evidence && <div className="chat-body">
+        <CitationDetails citation={evidence} headingRef={sourceRef} back={() => setEvidence(undefined)}/>
+      </div>}
+      <div className="chat-body" ref={logRef} hidden={!!evidence}>
           {!turns.length && <div className="welcome">
             <section className="welcome-card">
               <span className="avatar"><Icon name="SparkPlum"/></span>
@@ -154,7 +211,8 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
               const hasEvidence = answer?.kind === 'cited_answer' && !!answer.citations?.length;
               return <div className="exchange" key={turn.id}>
                 {turn.question && <p className="bubble">{turn.question}</p>}
-                {!answer && turn.status === 'failed' && <p className="chat-notice">This turn could not be completed.</p>}
+                {!answer && turn.status === 'failed' && <p className="chat-notice">
+                  {turn.failureCode === 'cancelled' ? 'Response stopped.' : 'This turn could not be completed.'}</p>}
                 {answer && <>
                   <div className="answer-author"><span className="avatar"><Icon name="SparkOrangeInk"/></span>AU सहायक</div>
                   <article className="response">
@@ -164,18 +222,27 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
                     {answer.ticket && <p className="diagnostic">Demo ticket logged · {answer.ticket.cluster_id}</p>}
                     <SafeMarkdown text={answer.text}/>
                     {answer.ticket && <p className="ticket-note">Logged in the hackathon dashboard. Official AU Bank support is available separately.</p>}
-                    {hasEvidence && <details className="why">
-                      <summary>Why this answer</summary>
-                      <div>Based on the official AU Bank sources below.</div>
+                    {hasEvidence && <details className="why sources">
+                      <summary>Sources &amp; links ({answer.citations?.length})</summary>
                       {answer.citations?.some(citation => citation.pageMatch) &&
                         <div>Current page · {answer.whyThisAnswer.pageLabel}</div>}
                       {answer.whyThisAnswer.previousTurnId && <div>Used the previous question for context</div>}
+                      {answer.citations?.map(citation => {
+                        const url = officialUrl(citation.sourceUrl);
+                        return <div className="source-row" key={citation.id}>
+                          <button type="button" id={'source-' + citation.id} className="citation"
+                            onClick={event => {
+                              origin.current = {button: event.currentTarget, top: logRef.current?.scrollTop ?? 0};
+                              setEvidence(citation);
+                            }}>
+                            <span><Icon name="BookPlum"/>{citation.title}</span>
+                            <small>View evidence{citation.documents?.length ? ' & documents' : ''}</small>
+                          </button>
+                          {url && <a href={url} target="_blank" rel="noopener noreferrer"
+                            aria-label={'Open official AU source in a new tab for ' + citation.title}>Open ↗</a>}
+                        </div>;
+                      })}
                     </details>}
-                    {answer.citations?.map(citation => <button key={citation.id} id={'source-' + citation.id} className="citation"
-                      onClick={() => setEvidence(citation)}>
-                      <span><Icon name="BookPlum"/>{citation.title}<Icon name="DiagPlum"/></span>
-                      <small>{citation.locator}{citation.pageMatch ? ' · Current page' : ''}{citation.documents?.length ? ' · PDF' : ''}</small>
-                    </button>)}
                     <div className="response-tools">
                       <button type="button" className="chat-tool" onClick={() => {
                         void navigator.clipboard.writeText(answer.text).then(() => setCopied(turn.id), () => setCopied('failed'));
@@ -184,7 +251,8 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
                       {debug && <span>{answer.cacheHit ? 'Cache hit · ' : ''}{answer.latencyMs} ms</span>}
                       {debug && <time dateTime={turn.createdAt}>{new Date(turn.createdAt).toLocaleTimeString()}</time>}
                     </div>
-                    {debug && !!answer.trace?.length && <Trace steps={answer.trace}/>}
+                    {debug && (!!answer.trace?.length || answer.metrics) &&
+                      <Trace steps={answer.trace ?? []} metrics={answer.metrics} visible={turn.firstVisibleMs}/>}
                   </article>
                   {!!answer.actions?.length && <div className="answer-actions">
                     {answer.actions.map(action => {
@@ -203,9 +271,12 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
               </div>;
             })}
           </div>
-        </>}
-        {pending && <p className="chat-notice" role="status">{pending === 'queued' ? 'Question queued…'
-          : pending === 'processing' ? 'Checking AU sources…' : 'Connecting to AU Sahayak…'}</p>}
+        {preview && <article className="response" data-preview><SafeMarkdown text={preview}/></article>}
+        {pending && <p className="chat-notice" role="status">
+          {stopping ? 'Stopping…' : liveStages[pending] ?? liveStages.processing}
+          {canStop && <button type="button" className="chat-tool" onClick={stop} disabled={stopping}
+            aria-label="Stop response">■ Stop</button>}
+        </p>}
         {issue && <div className="chat-notice" role="alert">{issue.text}{' '}
           {issue.retry && <button type="button" className="choice" onClick={issue.retry}>Try again</button>}
         </div>}

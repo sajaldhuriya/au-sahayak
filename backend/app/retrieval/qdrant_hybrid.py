@@ -1,4 +1,5 @@
 from typing import Dict, List, Optional
+from urllib.parse import urlsplit
 from fastembed import SparseTextEmbedding, TextEmbedding
 from qdrant_client import QdrantClient, models
 
@@ -72,19 +73,22 @@ class HybridSearcher:
         current_url: Optional[str] = None,
         category: Optional[str] = None,
         top_k: int = settings.RRF_TOP_K,
+        target_urls: Optional[List[str]] = None,
     ) -> List[RetrievedChild]:
         dense_vec, sparse_vec = measured("query_embedding", self._encode_query, query)
         merged: Dict[str, RetrievedChild] = {}
 
         # 1. Page-aware pass if user is viewing a specific AU Bank page
         normalized_bases: List[str] = []
-        if current_url:
+        if current_url and urlsplit(current_url).path.strip("/"):
             normalized_bases = self._normalize_base_url(current_url)
+        target_bases = [base for url in target_urls or [] for base in self._normalize_base_url(url)]
+        if target_bases or normalized_bases:
             page_filter = models.Filter(
                 must=[
                     models.FieldCondition(
                         key="base_url",
-                        match=models.MatchAny(any=normalized_bases),
+                        match=models.MatchAny(any=target_bases or normalized_bases),
                     )
                 ]
             )
@@ -111,7 +115,7 @@ class HybridSearcher:
                     text=payload.get("text", ""),
                     documents=payload.get("documents", []),
                     rrf_score=float(pt.score or 0.0) * settings.PAGE_BOOST_MULTIPLIER,
-                    is_page_match=True,
+                    is_page_match=payload.get("base_url", "") in normalized_bases,
                 )
 
         # 2. Global bank-wide hybrid RRF pass
@@ -162,4 +166,9 @@ class HybridSearcher:
 
         event("fusion", count=len(merged), boost=settings.PAGE_BOOST_MULTIPLIER, page_match=bool(current_url))
         ranked = sorted(merged.values(), key=lambda c: c.rrf_score, reverse=True)
+        if target_bases:
+            # Protect a few scoped candidates before the expensive cross-encoder.
+            scoped = [c for c in ranked if c.base_url in target_bases][:max(1, top_k // 3)]
+            reserved = {c.point_id for c in scoped}
+            ranked = scoped + [c for c in ranked if c.point_id not in reserved]
         return ranked[:top_k]

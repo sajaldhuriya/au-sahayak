@@ -25,5 +25,5 @@ class Config(Contract):
         return self
 
 
-def load_config(path: Path = PACKAGE / "configs/evaluation.yaml") -> Config:
+def load_config(path: Path = PACKAGE / "core/evaluation.yaml") -> Config:
     return Config.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))

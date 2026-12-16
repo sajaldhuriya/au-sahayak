@@ -63,7 +63,12 @@ try {
     await say(page, 'is there any acciunt for less than 18');
     await panel(page).locator('.exchange').last().getByText(/Kids Savings Account/i).first().waitFor();
     await say(page, 'What is the minimum average monthly balance for AU Digital Savings Account?');
-    await panel(page).locator('.exchange').last().locator('.citation').first().waitFor();
+    const newest = panel(page).locator('.exchange').last();
+    await newest.locator('.sources summary').waitFor();
+    assert.equal(await newest.locator('.citation').first().isVisible(), false);
+    await newest.locator('.sources summary').click();
+    await newest.locator('.citation').first().waitFor();
+    await newest.locator('.source-row a').first().waitFor();
     const sessionId = await page.evaluate(() => sessionStorage.getItem('au-sahayak-session'));
     await page.goto(base + '/digital-savings');
     await panel(page).getByText('AU Digital Savings Account', {exact: true}).first().waitFor();
@@ -75,11 +80,14 @@ try {
     await faqTrace.getByText('Hybrid Qdrant search', {exact: true}).waitFor();
     await page.screenshot({path: destination + '/desktop-answer-trace.png', animations: 'disabled'});
 
-    const firstCitation = panel(page).locator('.citation').first();
+    const sources = panel(page).locator('.sources').first();
+    if (!await sources.evaluate(el => el.open)) await sources.locator('summary').click();
+    const firstCitation = sources.locator('.citation').first();
     await firstCitation.click();
     await panel(page).getByRole('link', {name: 'Open official AU source', exact: false}).waitFor();
     await page.screenshot({path: destination + '/desktop-evidence.png', animations: 'disabled'});
     await panel(page).getByRole('button', {name: 'Back to answer'}).click();
+    await firstCitation.waitFor();
 
     const submitting = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/turns'));
     await say(page, 'Aur charges?');

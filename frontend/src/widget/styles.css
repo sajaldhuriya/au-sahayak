@@ -93,6 +93,12 @@ p, h1, h2, h3, dl, dd { margin: 0; }
 .citation { width: 100%; margin-top: 7px; padding: 8px 11px; border: 1px solid var(--purple-edge); border-radius: 10px; background: white; text-align: left; font-size: 12px; font-weight: 750; }
 .citation span { display: flex; align-items: center; gap: 6px; }
 .citation small { display: block; color: var(--slate); margin-top: 2px; font-weight: 500; }
+.sources summary { color: var(--plum); padding: 3px 0; }
+.sources[open] summary { margin-bottom: 6px; }
+.source-row { display: flex; align-items: center; gap: 6px; margin-top: 6px; background: white; border: 1px solid var(--purple-edge); border-radius: 10px; }
+.source-row .citation { flex: 1; min-width: 0; margin: 0; border: 0; overflow-wrap: anywhere; }
+.source-row a { padding: 12px 9px; color: var(--plum); font-weight: 750; white-space: nowrap; }
+.source-row a:hover, .source-row .citation:hover small { text-decoration: underline; }
 .answer-actions { margin-top: 9px; }
 .back { display: flex; align-items: center; gap: 5px; padding: 0; margin-bottom: 10px; background: transparent; color: var(--plum); font-size: 12px; font-weight: 750; }
 .evidence h2 { font-size: 23px; letter-spacing: -.04em; margin: 7px 0 4px; }

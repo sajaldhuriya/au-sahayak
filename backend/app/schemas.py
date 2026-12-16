@@ -91,6 +91,7 @@ class RetrievedChild(BaseModel):
 
 
 class HydratedParent(BaseModel):
+    hybrid_rank: Optional[int] = Field(default=None, ge=1, exclude=True)
     parent_id: str
     record_id: str
     url: str

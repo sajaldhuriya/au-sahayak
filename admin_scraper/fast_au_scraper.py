@@ -15,6 +15,13 @@ import nodriver as uc
 from bs4 import BeautifulSoup
 from markdownify import markdownify as md
 
+if __package__:
+    from .browser_pdf import stage
+    from .pdf_discovery import Catalog, official, pdf_url
+else:
+    from browser_pdf import stage
+    from pdf_discovery import Catalog, official, pdf_url
+
 _orig_unraisablehook = sys.unraisablehook
 
 
@@ -31,7 +38,9 @@ sys.unraisablehook = _quiet_proactor_pipe_hook
 
 # Resolve paths relative to project root (au-sahayak/) regardless of working directory
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_RAW_DIR = PROJECT_ROOT / "data" / "raw"
+MANAGED = bool(os.environ.get("AU_REFRESH_DIR"))
+INTERACTIVE = not MANAGED or os.environ.get("AU_REFRESH_INTERACTIVE") == "1"
+DATA_RAW_DIR = Path(os.environ["AU_REFRESH_DIR"]) if MANAGED else PROJECT_ROOT / "data" / "raw"
 DATA_RAW_DIR.mkdir(parents=True, exist_ok=True)
 
 BASE_URL = "https://www.au.bank.in"
@@ -155,21 +164,87 @@ async def prepare_page_fast(tab):
         pass
 
 
-async def fetch_sitemap_entries(tab, sitemap_url: str, seen_sitemaps: set = None) -> dict[str, str]:
+def crawl_event(**fields):
+    if MANAGED:
+        print("AU_REFRESH " + json.dumps(fields), flush=True)
+
+
+async def managed_sitemap(url):
+    script = PROJECT_ROOT / "frontend" / "scripts" / "au-sitemap.mjs"
+    proc = await asyncio.create_subprocess_exec(
+        "node", str(script), url, stdout=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024
+    )
+    xml = ""
+    try:
+        async for line in proc.stdout:
+            message = json.loads(line)
+            if message.get("challenge"):
+                crawl_event(stage="Complete AU verification in Chrome (2 minutes)" if INTERACTIVE
+                            else "AU requires verification. Try a manual refresh.")
+            if "xml" in message:
+                xml = message["xml"]
+        if await proc.wait() or not xml:
+            crawl_event(crawl_error="Could not read AU sitemap in Chrome. Check verification and retry.")
+        return xml
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+async def sitemap_xml(tab):
+    # Chrome renders a formatted tree; use the original XML elements, including
+    # escaped URL parameters, rather than reparsing the display text.
+    waiting = False
+    for _ in range(240 if INTERACTIVE else 30):
+        try:
+            result = await tab.evaluate("""(() => {
+                const root = document.querySelector('urlset, sitemapindex');
+                if (root && document.readyState !== 'loading') {
+                    return new XMLSerializer().serializeToString(root);
+                }
+                const text = document.body?.innerText || '';
+                if (/Just a moment|Attention Required|security verification|verify you are human/i.test(
+                        document.title + ' ' + text.slice(0, 500))) return 'challenge';
+                return /<(urlset|sitemapindex)\\b/.test(text) ? text : '';
+            })()""")
+            if result == "challenge":
+                if not waiting:
+                    crawl_event(stage="Complete AU verification in Chrome (2 minutes)" if INTERACTIVE
+                                else "AU requires verification. Try a manual refresh.")
+                waiting = True
+            elif result:
+                crawl_event(stage="Reading live sitemap")
+                return result
+        except Exception:
+            # The document can reload during verification.
+            pass
+        await asyncio.sleep(0.5)
+        if _ >= 29 and not waiting:
+            break
+    if waiting:
+        crawl_event(crawl_error="AU verification did not finish. Retry manually in Chrome.")
+    return ""
+
+
+async def fetch_sitemap_entries(tab, sitemap_url: str, seen_sitemaps: set = None,
+                                catalog=None, pdf_pages=None) -> dict[str, str]:
     if seen_sitemaps is None:
         seen_sitemaps = set()
     sitemap_url = normalize_url(sitemap_url)
-    if sitemap_url in seen_sitemaps:
+    if sitemap_url in seen_sitemaps or not official(sitemap_url):
         return {}
     seen_sitemaps.add(sitemap_url)
 
     entries: dict[str, str] = {}
     try:
-        await tab.get(sitemap_url)
-        await wait_for_cloudflare(tab, timeout=15)
-        raw_xml = await tab.evaluate("document.documentElement.innerText || document.body.innerText || ''")
-        if "<urlset" not in raw_xml and "<sitemapindex" not in raw_xml:
-            raw_xml = await tab.get_content()
+        if MANAGED:
+            raw_xml = await managed_sitemap(sitemap_url)
+        else:
+            await tab.get(sitemap_url)
+            raw_xml = await sitemap_xml(tab)
+            if "<urlset" not in raw_xml and "<sitemapindex" not in raw_xml:
+                raw_xml = await tab.get_content()
 
         clean_xml = re.sub(r'\sxmlns(?::\w+)?="[^"]+"', "", raw_xml)
         match = re.search(r"(<(?:sitemapindex|urlset)[\s\S]*</(?:sitemapindex|urlset)>)", clean_xml)
@@ -180,18 +255,30 @@ async def fetch_sitemap_entries(tab, sitemap_url: str, seen_sitemaps: set = None
 
         child_urls = [sm.findtext("loc").strip() for sm in root.findall(".//sitemap") if sm.findtext("loc")]
         for child_url in child_urls:
-            entries.update(await fetch_sitemap_entries(tab, child_url, seen_sitemaps))
+            entries.update(await fetch_sitemap_entries(tab, child_url, seen_sitemaps, catalog, pdf_pages))
 
+        direct = {}
         for url_node in root.findall(".//url"):
             loc = url_node.findtext("loc")
             if not loc:
                 continue
             clean_loc = normalize_url(loc.strip())
-            if not is_rag_relevant_url(clean_loc):
+            if not official(clean_loc):
                 continue
             lastmod = (url_node.findtext("lastmod") or "").strip()
+            if document := pdf_url(sitemap_url, clean_loc):
+                direct[document] = ""
+                continue
+            if pdf_pages is not None and "?" not in clean_loc and not re.search(
+                r"\.(jpg|png|gif|jpeg|zip|xml|mp[34]|svg|webp|docx?|xlsx?)$", clean_loc, re.I
+            ):
+                pdf_pages[clean_loc] = lastmod
+            if not is_rag_relevant_url(clean_loc):
+                continue
             if clean_loc not in entries or lastmod > entries[clean_loc]:
                 entries[clean_loc] = lastmod
+        if catalog is not None and root.tag.endswith("urlset"):
+            catalog.pages[sitemap_url] = {"lastmod": "", "links": direct}
     except Exception as e:
         print(f"[ERR] Sitemap {sitemap_url}: {e}")
 
@@ -396,21 +483,33 @@ async def scrape_worker(
     lastmod: str,
     idx: int,
     total: int,
+    catalog=None,
+    pdf_only=False,
 ) -> tuple[str, list[dict] | None]:
     async with sem:
         tab = None
         try:
             tab = await browser.get(url, new_tab=True)
             if not await wait_for_cloudflare(tab, timeout=12):
+                crawl_event(issue=dict(url=url, reason="Page blocked or timed out during verification"))
                 print(f"[{idx}/{total}] Blocked: {url}")
                 return url, None
 
             await prepare_page_fast(tab)
             html = await tab.get_content()
+            if catalog is not None:
+                final = await tab.evaluate("location.href")
+                if not official(final):
+                    crawl_event(issue=dict(url=url, reason="Redirect outside the approved AU site"))
+                    return url, None
+                catalog.observe(url, html, lastmod, final)
+            if pdf_only:
+                return url, None
             records = clean_and_extract(html, url, lastmod)
             print(f"[{idx}/{total}] OK ({len(records)} chunks): {url}")
             return url, records
         except Exception as e:
+            crawl_event(issue=dict(url=url, reason="Page processing failed: " + type(e).__name__))
             print(f"[{idx}/{total}] ERR {url}: {e}")
             return url, None
         finally:
@@ -421,20 +520,68 @@ async def scrape_worker(
                     pass
 
 
-async def run_scrape_cycle(force_refresh: bool = False):
+async def run_scrape_cycle(force_refresh: bool = False, pdf_sweep: bool = False, pdf_batch: int = 0):
     t0 = time.perf_counter()
     existing_by_url = load_existing_records(OUTPUT_FILE)
+    if MANAGED and not existing_by_url:
+        raise RuntimeError("Missing source snapshot")
     print(f"Loaded {len(existing_by_url)} cached URLs from {OUTPUT_FILE}.")
 
-    browser = await uc.start(headless=False)
-    main_tab = await browser.get(BASE_URL)
+    browser = None
+    main_tab = None
+    if not MANAGED or pdf_sweep or pdf_batch:
+        browser = await uc.start(headless=not INTERACTIVE)
+        main_tab = await browser.get("about:blank")
 
-    print("Passing initial Cloudflare check...")
-    if not await wait_for_cloudflare(main_tab):
-        print("Solve Cloudflare manually in browser (15s)...")
-        await asyncio.sleep(15)
+    async def download_batch():
+        if pdf_batch:
+            results = await stage(main_tab, DATA_RAW_DIR, pdf_batch)
+            print(f"Staged {sum(v == 'staged' for v in results.values())}/{len(results)} browser PDFs")
 
-    sitemap_entries = await fetch_sitemap_entries(main_tab, SITEMAP_URL)
+    catalog = Catalog(DATA_RAW_DIR)
+    catalog.seed(rec for group in existing_by_url.values() for rec in group)
+    pdf_pages = {BASE_URL: ""}
+    sitemap_entries = await fetch_sitemap_entries(main_tab, SITEMAP_URL, catalog=catalog, pdf_pages=pdf_pages)
+    if MANAGED and not sitemap_entries:
+        if browser:
+            browser.stop()
+        raise RuntimeError("No live sitemap")
+    if pdf_sweep:
+        sem = asyncio.Semaphore(CONCURRENCY)
+        live_count = len(pdf_pages) - 1
+        if not live_count and os.path.exists(LOCAL_SITEMAP_FALLBACK):
+            for item in json.loads(Path(LOCAL_SITEMAP_FALLBACK).read_text(encoding="utf8")):
+                u = item if isinstance(item, str) else item.get("url", "")
+                if official(u) and "?" not in u and not pdf_url(BASE_URL, u):
+                    pdf_pages[u.split("#")[0]] = ""
+        visited = set()
+        limit = 10000
+        try:
+            while len(visited) < limit:
+                pending = sorted(pdf_pages.keys() - visited) or sorted(catalog.frontier - visited)
+                if not pending:
+                    break
+                batch = pending[:min(24, limit - len(visited))]
+                start = len(visited)
+                visited.update(batch)
+                await asyncio.gather(*(
+                    scrape_worker(sem, browser, u, pdf_pages.get(u, ""), start+i+1, start+len(pending), catalog, True)
+                    for i, u in enumerate(batch)
+                ))
+                catalog.save()
+                if not catalog.observed:
+                    break
+            if catalog.observed:
+                await download_batch()
+        finally:
+            browser.stop()
+            report = dict(live_sitemap_pages=live_count, attempted=len(visited),
+                          observed=len(catalog.observed), failed_or_blocked=sorted(visited - catalog.observed),
+                          pending=sorted((pdf_pages.keys() | catalog.frontier) - visited))
+            (Path(DATA_RAW_DIR) / "pdf_sweep.json").write_text(json.dumps(report, indent=2), encoding="utf8")
+        if not catalog.observed:
+            raise RuntimeError("No pages verified. Check pdf_sweep.json")
+        return
     if sitemap_entries:
         with open(LOCAL_SITEMAP_FALLBACK, "w", encoding="utf-8") as f:
             json.dump([{"url": u, "lastmod": lm} for u, lm in sitemap_entries.items()], f, indent=2)
@@ -452,8 +599,12 @@ async def run_scrape_cycle(force_refresh: bool = False):
         return
 
     # Prune URLs removed from sitemap
-    for u in set(existing_by_url.keys()) - set(sitemap_entries.keys()):
-        del existing_by_url[u]
+    missing = set(existing_by_url) - set(sitemap_entries)
+    if not MANAGED:
+        for u in missing:
+            del existing_by_url[u]
+    # Absence in one sitemap is insufficient to remove verified records.
+    failures = 0
 
     # Queue ONLY URLs that are new OR whose sitemap <lastmod> changed
     if force_refresh:
@@ -466,7 +617,7 @@ async def run_scrape_cycle(force_refresh: bool = False):
                 urls_to_scrape.append((url, sitemap_lastmod))
                 continue
             saved_lastmod = (cached_recs[0].get("lastmod") or "").strip()
-            if sitemap_lastmod != saved_lastmod:
+            if sitemap_lastmod != saved_lastmod or (MANAGED and not sitemap_lastmod):
                 urls_to_scrape.append((url, sitemap_lastmod))
 
     if MAX_PAGES:
@@ -479,12 +630,28 @@ async def run_scrape_cycle(force_refresh: bool = False):
         f"Modified/New to scrape: {len(urls_to_scrape)}"
     )
 
+    new_pages = sum(url not in existing_by_url for url, _ in urls_to_scrape)
+
+    def report(done):
+        if MANAGED:
+            state = dict(pages=len(sitemap_entries), new_pages=new_pages, queued=len(urls_to_scrape),
+                         scanned=done, failed_pages=failures, missing_pages=len(missing))
+            print("AU_REFRESH " + json.dumps(state), flush=True)
+
+    report(0)
     if not urls_to_scrape:
+        catalog.save()
         save_records(OUTPUT_FILE, existing_by_url)
-        browser.stop()
+        try:
+            await download_batch()
+        finally:
+            if browser:
+                browser.stop()
         print("No URLs modified in sitemap. Exiting cleanly.")
         return
 
+    if not browser:
+        browser = await uc.start(headless=not INTERACTIVE)
     seen_hashes = {
         rec["content_hash"]: u
         for u, recs in existing_by_url.items()
@@ -498,17 +665,20 @@ async def run_scrape_cycle(force_refresh: bool = False):
     for start in range(0, len(urls_to_scrape), batch_size):
         batch = urls_to_scrape[start : start + batch_size]
         tasks = [
-            scrape_worker(sem, browser, u, lm, start + i + 1, len(urls_to_scrape))
+            scrape_worker(sem, browser, u, lm, start + i + 1, len(urls_to_scrape), catalog)
             for i, (u, lm) in enumerate(batch)
         ]
         results = await asyncio.gather(*tasks)
 
         for url, recs in results:
             if recs is None:
+                failures += 1
                 # A blocked or failed fetch provides no evidence that a page was removed.
                 continue
             if not recs or any("performing security verification" in rec["content_markdown"].casefold()
                                for rec in recs):
+                crawl_event(issue=dict(url=url, reason="No usable text or verification page returned"))
+                failures += 1
                 continue
             valid = []
             for rec in recs:
@@ -522,13 +692,18 @@ async def run_scrape_cycle(force_refresh: bool = False):
 
             if valid:
                 existing_by_url[url] = valid
-            elif url in existing_by_url:
+            elif not MANAGED and url in existing_by_url:
                 # Page modified into empty/excluded content -> remove stale entry
                 del existing_by_url[url]
 
         save_records(OUTPUT_FILE, existing_by_url)
+        catalog.save()
+        report(start + len(batch))
 
-    browser.stop()
+    try:
+        await download_batch()
+    finally:
+        browser.stop()
     await asyncio.sleep(0.5)
     elapsed = time.perf_counter() - t0
     total_chunks = sum(len(v) for v in existing_by_url.values())
@@ -553,16 +728,21 @@ async def main():
         action="store_true",
         help="Force re-scrape all sitemap URLs ignoring lastmod",
     )
+    parser.add_argument("--pdf-sweep", action="store_true",
+                        help="Refresh PDF links across all sitemap languages without changing HTML records")
+    parser.add_argument("--pdf-batch", type=int, default=0, help="Stage this many selected PDFs in Chrome plus pinned files")
     args = parser.parse_args()
+    if args.pdf_batch < 0:
+        parser.error("--pdf-batch cannot be negative")
 
     if not args.daemon:
-        await run_scrape_cycle(force_refresh=args.force)
+        await run_scrape_cycle(force_refresh=args.force, pdf_sweep=args.pdf_sweep, pdf_batch=args.pdf_batch)
         return
 
     sleep_seconds = int(args.interval_hours * 3600)
     while True:
         print(f"\n[{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ')}] Checking sitemap for modified URLs...")
-        await run_scrape_cycle(force_refresh=args.force)
+        await run_scrape_cycle(force_refresh=args.force, pdf_sweep=args.pdf_sweep, pdf_batch=args.pdf_batch)
         print(f"Sleeping for {args.interval_hours} hours until next automatic check...")
         await asyncio.sleep(sleep_seconds)
 

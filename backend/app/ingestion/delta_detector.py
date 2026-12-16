@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 from app.config import settings
+from app.ingestion.chunker import cleaning_revision
 from app.ingestion.pdf_extractor import load_source_documents
 from app.schemas import DeltaBatch, RawWebRecord
 
@@ -41,8 +42,10 @@ class DeltaDetector:
 
     @staticmethod
     def compute_hash(rec: RawWebRecord) -> str:
+        revision = cleaning_revision(rec.content_markdown)
         canonical = json.dumps(
             {
+                **({"cleaned_sha256": revision} if revision else {}),
                 "url": rec.url.strip(),
                 "category": rec.category.strip(),
                 "sub_topic": rec.sub_topic.strip(),
@@ -55,7 +58,7 @@ class DeltaDetector:
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-    def load_and_dedup(self, json_path: Path | None = None) -> Tuple[int, List[RawWebRecord]]:
+    def load_and_dedup(self, json_path: Path | None = None, *, progress=None) -> Tuple[int, List[RawWebRecord]]:
         target = json_path or (
             settings.RAW_JSON_PATH if settings.RAW_JSON_PATH.exists() else settings.FALLBACK_JSON_PATH
         )
@@ -64,15 +67,20 @@ class DeltaDetector:
 
         raw_list = json.loads(target.read_text(encoding="utf-8"))
         records = [RawWebRecord(**item) for item in raw_list]
-        records.extend(load_source_documents(target))
-        deduped: Dict[Tuple[str, str], RawWebRecord] = {}
-
+        records.extend(load_source_documents(target, progress=progress) if progress else load_source_documents(target))
+        deduped = {}
+        ids = set()
         for rec in records:
-            key = (rec.url.strip(), rec.sub_topic.strip())
-            existing = deduped.get(key)
-            if not existing or len(rec.content_markdown) > len(existing.content_markdown):
-                rec.content_hash = self.compute_hash(rec)
-                deduped[key] = rec
+            digest = self.compute_hash(rec)
+            if digest in deduped:
+                continue
+            if rec.record_id in ids:
+                rec.record_id += "-" + digest[:16]
+            if rec.record_id in ids:
+                raise ValueError("Duplicate record identity")
+            ids.add(rec.record_id)
+            rec.content_hash = digest
+            deduped[digest] = rec
 
         return len(records), list(deduped.values())
 

@@ -36,4 +36,8 @@ function Demo() {
   </>;
 }
 
-createRoot(document.getElementById('root')!).render(<Demo/>);
+const root = createRoot(document.getElementById('root')!);
+if (location.pathname.replace(/\/+$/, '') === '/admin') {
+  document.title = 'Staff workspace · AU Sahayak';
+  void import('./Admin').then(({Admin}) => root.render(<Admin/>));
+} else root.render(<Demo/>);
