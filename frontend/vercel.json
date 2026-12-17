@@ -1,0 +1,17 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/v1/chat/sessions",
+      "destination": "https://au-sahayak-api.duckdns.org/v1/chat/sessions"
+    },
+    {
+      "source": "/v1/chat/sessions/:path*",
+      "destination": "https://au-sahayak-api.duckdns.org/v1/chat/sessions/:path*"
+    },
+    {
+      "source": "/api/admin/:path*",
+      "destination": "https://au-sahayak-api.duckdns.org/api/admin/:path*"
+    }
+  ]
+}
