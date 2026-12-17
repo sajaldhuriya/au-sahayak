@@ -12,6 +12,30 @@
     {
       "source": "/api/admin/:path*",
       "destination": "https://au-sahayak-api.duckdns.org/api/admin/:path*"
+    },
+    {
+      "source": "/savings",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/digital-savings",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/value-savings",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/fees",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/support",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/admin",
+      "destination": "/index.html"
     }
   ]
 }
