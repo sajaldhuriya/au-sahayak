@@ -901,3 +901,23 @@ The tracked-and-ignored list should be empty. Only data/README.md should be trac
 Keep the four environment templates free of credentials. Include the backend requirements lock, Dockerfile and its ignore file, Chromium profile, Compose and Caddy configurations, frontend lockfile, application code, deployment scripts and evaluation runner. Keep private environment files, credentials, local databases, model caches, evaluation datasets, telemetry, generated reports and backup sets out of the release. A source-only checkout requires the separate V2 data setup above.
 
 Before pushing, confirm the branch, remote, author and intended tag. If a private credential ever appears in history, revoke it first and coordinate any history rewrite with the team.
+
+## Step 28 — GitHub Actions
+
+[Open Actions](https://github.com/sajaldhuriya/au-sahayak/actions/workflows/ci.yml). Pull requests to main and pushes to main run frontend and backend jobs. For a manual check select main, choose **checks** and leave the SHA blank. Builds download dependencies and models. The eight tests run without network access, LLM credentials or production data. CI publishes no image.
+
+To repeat the checks locally, run the frontend install and build from `frontend`. From the repository root in Bash with Docker running, use the commands below.
+
+```bash
+(cd frontend && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+export GITHUB_SHA=$(git rev-parse HEAD)
+docker build -f backend/Dockerfile -t "au-sahayak-ci:$GITHUB_SHA" .
+docker run --rm --network none -e AU_ENV=local   -v "$PWD/backend/tests/test_smoke.py:/app/backend/test_smoke.py:ro"   -v "$PWD/admin_scraper/test_browser_pdf.py:/app/admin_scraper/test_browser_pdf.py:ro"   -v "$PWD/admin_scraper/test_pdf_discovery.py:/app/admin_scraper/test_pdf_discovery.py:ro"   "au-sahayak-ci:$GITHUB_SHA" python -m unittest -v test_smoke admin_scraper.test_browser_pdf admin_scraper.test_pdf_discovery
+```
+
+### Before enabling a backend deployment
+
+1. Create separate GitHub environments named `staging` and `production`. Restrict both to main and configure required reviewers if available. Protect main and require the frontend and backend checks. A manual request alone does not enforce independent review.
+2. Use a separate host per environment with Docker Compose, a clean main checkout in `/opt/au-sahayak`, read-only Git access, a configured `backend/.venv`, the matching private environment file and restored databases. Keep application keys on the host. Configure environment secrets `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_KEY` and `DEPLOY_KNOWN_HOSTS` using a separately verified SSH host key.
+3. Leave repository variables `ALLOW_STAGING` and `ALLOW_PRODUCTION` unset until authorized. Enable only the intended target with the value `true`. After staging verification, production needs its own authorization.
+4. To request deployment, select main, the approved target and the full current main SHA. A mismatch skips deployment. Both checks must pass. The host rejects stale commits and local changes, then rebuilds the checked revision and runs Compose. This is a fresh server build, so the resulting image may differ from the CI build. The health check fails on degraded or unavailable service. A failed check after startup requires operator review and does not automatically roll back. Frontend deployment is separate.

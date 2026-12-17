@@ -1,6 +1,6 @@
 # Backend CI plan for GitHub Actions
 
-This is a checklist for future work. There is no active backend test suite in this folder. The previous 23 test files are available in Git under the baseline-v2 tag. To inspect their names, run `git ls-tree -r --name-only baseline-v2 -- backend/tests`.
+The Docker workflow runs `test_smoke.py` and the two PDF test modules offline. The remaining checklist describes future coverage. The previous 23 test files are available in Git under the baseline-v2 tag. To inspect their names, run `git ls-tree -r --name-only baseline-v2 -- backend/tests`.
 
 ## First pull request checks
 

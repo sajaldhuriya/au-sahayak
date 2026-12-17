@@ -14,8 +14,11 @@ ACTIONS = {
     "start": ["up", "-d", "--wait", "--wait-timeout", "300"],
     "status": ["ps", "-a"],
     "health": ["exec", "-T", "backend", "python", "-c",
-               "import httpx; d=httpx.get('http://127.0.0.1:8000/health').json(); "
-               "print(d['status'], d['operational_db'], d['operational_db_available'])"],
+               "import httpx; r=httpx.get('http://127.0.0.1:8000/health'); "
+               "r.raise_for_status(); d=r.json(); "
+               "print(d['status'], d['operational_db'], d['operational_db_available']); "
+               "raise SystemExit(0 if d['status']=='ok' and d['operational_db_available'] "
+               "and d['qdrant_available'] else 1)"],
     "stop": ["down"],
 }
 

@@ -1,6 +1,6 @@
 # AU Sahayak V2 production plan
 
-**Status as of 17 December 2026** — `v2.0.0-rc.1` is frozen for private staging. Public release awaits verification. Steps 01–03 passed offline checks. Step 04 passed a local failover drill using both live providers. Step 05 passed offline cache checks. Step 06 passed locally with live DeepSeek routing and isolated demo tickets. Step 07 completed offline. Step 08 passed offline checks. Phase C Steps 19 and 20 passed isolated staff access and traffic controls. Step 21 passed local configuration checks. Step 22 passed local budget checks. Step 23 passed a local restore drill. Step 24 passed local health and recovery checks. Step 25 passed isolated privacy checks. Phase D Step 26 passed local repository checks. Step 27 records the finalized V2 source release as `v2.0.0`. Next is Step 28. Staging and public deployment are separate milestones. EC2 restore is still pending. Use the [run instructions](RUNNER.md) and keep longer-term work in the [V3 roadmap](V3_ROADMAP.md).
+**Status as of 17 December 2026** — `v2.0.0-rc.1` is frozen for private staging. Public release awaits verification. Steps 01–03 passed offline checks. Step 04 passed a local failover drill using both live providers. Step 05 passed offline cache checks. Step 06 passed locally with live DeepSeek routing and isolated demo tickets. Step 07 completed offline. Step 08 passed offline checks. Phase C Steps 19 and 20 passed isolated staff access and traffic controls. Step 21 passed local configuration checks. Step 22 passed local budget checks. Step 23 passed a local restore drill. Step 24 passed local health and recovery checks. Step 25 passed isolated privacy checks. Phase D Step 26 passed local repository checks. Step 27 records the finalized V2 source release as `v2.0.0`. Step 28 adds automated checks and a disabled-by-default deployment job. Next is Step 29. Staging and public deployment are separate milestones. EC2 restore is still pending. Use the [run instructions](RUNNER.md) and keep longer-term work in the [V3 roadmap](V3_ROADMAP.md).
 
 ## Current configuration
 
@@ -129,7 +129,7 @@ Mark a step complete after verifying its result. Prefer saved reports and offlin
   - Verified 35 exclusion paths, the four blank credential templates and required build inputs. A temporary source-only copy passed backend import and OpenAPI generation using the existing Python environment, offline npm ci and the frontend production build. No model calls, publication or live data changes.
   - Repeat the staged review in RUNNER.md immediately before making the release commit.
 - [x] 27. Publish the approved V2 source on main with the annotated `v2.0.0` release tag.
-- [ ] 28. Configure GitHub Actions for offline checks, image builds and controlled deployment.
+- [x] 28. Configure GitHub Actions for offline checks, image builds and controlled deployment.
 - [ ] 29. Deploy the backend and Qdrant to staging. Confirm private connectivity and collection health.
 - [ ] 30. Deploy the frontend on Vercel.
 - [ ] 31. Connect the frontend to the backend through the approved proxy.
