@@ -31,9 +31,19 @@ def _check_file():
     import sys
     from dotenv import dotenv_values
 
-    if len(sys.argv) != 2:
+    via_stdin = sys.argv[2:] == ["--secrets-stdin"]
+    if len(sys.argv) != 2 and not via_stdin:
         raise SystemExit("Usage: python -m app.config PATH_TO_DEPLOYMENT_ENV")
     values = dotenv_values(sys.argv[1], interpolate=False, encoding="utf-8-sig")
+    if via_stdin:
+        import json
+        overrides = json.load(sys.stdin)
+        if not isinstance(overrides, dict) or any(
+            k not in SECRET_KEYS or values.get(k) or not isinstance(v, str)
+            for k, v in overrides.items()
+        ):
+            raise SystemExit("Unexpected secret overrides")
+        values.update(overrides)
     path = Path(sys.argv[1]).resolve()
     mode = values.get("AU_ENV")
     if mode not in {"staging", "production"} or path.name != f".env.{mode}":

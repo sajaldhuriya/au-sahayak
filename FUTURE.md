@@ -89,3 +89,8 @@ The 15 December manual refresh in data/indexes/v2_cpu/refresh_status.json finish
 - [RAGAS](https://arxiv.org/abs/2309.15217) — separate context relevance, faithfulness and answer quality. Cross-check automated scores against manually verified AU evidence.
 
 For each change, record the failing stage, dataset version, index revision, prompt version, model, before and after metrics, regressions and rollback procedure.
+
+## UC1 interface requirements deferred until after staging
+
+- [ ] P1 — Voice input. Let customers dictate in English, Hindi and Hinglish, review and edit the transcript before sending, and use text when microphone access is unavailable. Request consent, avoid retaining audio and apply the same privacy checks as typed chat. Test recognition and answer quality across all three language modes.
+- [ ] P1 — Embeddable chatbot. Reuse the chat UI in a lightweight, versioned JavaScript widget that an authorized website can load with one script tag. Support branding, placement, language and behavior. Verify page awareness without sensitive URL data, origin restrictions, session isolation, accessibility and load time on a separate demo page. An npm package is an optional alternative.

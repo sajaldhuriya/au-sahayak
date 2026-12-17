@@ -1,0 +1,54 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: AU Sahayak EC2 access profile only. No compute or network changes.
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [staging, production]
+    Default: staging
+  Owner:
+    Type: String
+    MinLength: 1
+Resources:
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Tags:
+        - {Key: Project, Value: au-sahayak}
+        - {Key: Owner, Value: {Ref: Owner}}
+        - {Key: Environment, Value: {Ref: Environment}}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SessionAndAppSettings
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: ap-south-1
+              - Effect: Allow
+                Action: ssm:GetParameters
+                Resource:
+                  Fn::Sub: 'arn:${AWS::Partition}:ssm:ap-south-1:${AWS::AccountId}:parameter/au-sahayak/${Environment}/*'
+  HostProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - Ref: HostRole
+Outputs:
+  InstanceProfile:
+    Value: {Ref: HostProfile}
+  RoleName:
+    Value: {Ref: HostRole}

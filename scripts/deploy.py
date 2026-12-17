@@ -1,5 +1,6 @@
 """Run a validated Compose operation without inheriting application credentials."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -23,10 +24,47 @@ ACTIONS = {
 }
 
 
+def fetch_parameters(environment, values, system):
+    """Read only this environment's required secrets via the EC2 instance role."""
+    keys = ["ADMIN_SECRET_KEY", "QDRANT_API_KEY", "POSTGRES_PASSWORD",
+            "POSTGRES_APP_PASSWORD", "DEEPSEEK_API_KEY", "GROQ_API_KEY"]
+    if values.get("AU_TRACE_EXPORT") == "logfire":
+        keys.append("LOGFIRE_TOKEN")
+    if any(values.get(key) for key in [*keys, "LOGFIRE_TOKEN"]):
+        raise SystemExit("Clear file credentials before enabling Parameter Store")
+    names = {f"/au-sahayak/{environment}/{key}": key for key in keys}
+    # Avoid credentials or endpoint overrides from a user's AWS profile.
+    cli_env = dict(system, AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+                   AWS_PAGER="", AWS_MAX_ATTEMPTS="2")
+    try:
+        result = subprocess.run(
+            ["aws", "ssm", "get-parameters", "--region", "ap-south-1", "--names",
+             *names, "--with-decryption", "--output", "json"],
+            env=cli_env, capture_output=True, check=True, timeout=25)
+        payload = json.loads(result.stdout)
+        params = payload["Parameters"]
+        if payload.get("InvalidParameters") or len(params) != len(names):
+            raise ValueError
+        secrets = {}
+        for item in params:
+            value = item["Value"]
+            if item["Type"] != "SecureString" or not isinstance(value, str) or not value.strip():
+                raise ValueError
+            if any(c in value for c in "\r\n\0"):
+                raise ValueError
+            secrets[names[item["Name"]]] = value
+        if set(secrets) != set(keys):
+            raise ValueError
+        return secrets
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        raise SystemExit("Cannot read all SecureStrings. Check AWS CLI v2, EC2 role and parameter names.") from None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("environment", choices=("staging", "production"))
     parser.add_argument("action", choices=ACTIONS)
+    parser.add_argument("--ssm", action="store_true", help="Load SecureStrings with the Mumbai EC2 role")
     args = parser.parse_args()
     path = ROOT / (".env." + args.environment)
     if not path.is_file() or path.is_symlink():
@@ -43,8 +81,14 @@ def main():
         raise SystemExit("Wrong environment or unrecognized server settings")
     if any(values.get(key) is None for key in allowed):
         raise SystemExit("Missing server settings. Compare the private file with its template.")
-    result = subprocess.run([sys.executable, "-B", "-m", "app.config", str(path)],
-                            env=env, cwd=ROOT / "backend")
+    command = [sys.executable, "-B", "-m", "app.config", str(path)]
+    stdin = None
+    if args.ssm:
+        secrets = fetch_parameters(args.environment, values, env)
+        values.update(secrets)
+        command.append("--secrets-stdin")
+        stdin = json.dumps(secrets).encode()
+    result = subprocess.run(command, input=stdin, env=env, cwd=ROOT / "backend")
     if result.returncode:
         raise SystemExit(result.returncode)
     env.update(values)
