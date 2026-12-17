@@ -21,15 +21,15 @@ SWITCH = pattern(r"\b(?:instead|switch to|different question|forget that|new top
 REFERENCE = pattern(r"\b(?:under|below|above|less than|younger|age|minor|bachelor\w*|kyc|requirements?|"
                     r"fees?|charges?|rate|documents?|renew|eligibility|how many|compare|better|best|"
                     r"konsa|kaun sa|sahi|liye|kitne|dono|isme|wahi)\b|उम्र|दस्तावेज|कौन|कम|वाला|वाली|उसके|पात्र")
-REFUSE = pattern(r"\b(?:no (?:support )?ticket|(?:don.t|do not) (?:raise|create|book|escalate|want|file|open)|"
+REFUSE = pattern(r"\b(?:no (?:support ticket|ticket|(?:service|support) request)|(?:don.t|do not) (?:raise|create|book|escalate|want|file|open|submit|log|register|lodge)|"
                  r"skip escalation|(?:ticket|escalation) (?:nahi|nhi|mat)|no thanks|not yet|no need for a ticket|"
                  r"cancel (?:that|the) request|not file again|abhi nahi)\b|(?:टिकट|शिकायत).{0,16}(?:नहीं|मत|न भेज)|अभी नहीं")
 RESOLVED = pattern(r"\b(?:it worked|i got in|it has posted|close this chat|ab (?:login )?ho gaya)\b|"
                    r"लॉगिन हो गया|अब खुल गया|कार्ड.{0,12}मिल गया")
 INFORMATIONAL_FAILURE = pattern(r"\b(?:why|kyu[n]?|faq|policy|if it fails|what happens if)\b|क्यों|नीति")
-REQUEST = pattern(r"\b(?:(?:raise|file|open|book|create|submit|log|lodge|register)\s+(?:(?:a|an|my|support|new)\s+){0,3}(?:ticket|complaint)|"
+REQUEST = pattern(r"\b(?:(?:raise|file|open|book|create|submit|log|lodge|register)\s+(?:(?:a|an|my|support|new)\s+){0,3}(?:ticket|complaint|(?:service|support) request)|"
                   r"(?:connect|transfer|talk|speak)(?: me)? (?:to|with) (?:a |an )?(?:human|agent|person)|"
-                  r"escalate (?:it|this|my)|(?:ticket|support (?:case|request)|complaint) (?:bana\w*|kh[ou]l\w*|karo|kar do|raise|book|register)|"
+                  r"escalate (?:it|this|my)|(?:ticket|(?:support|service) (?:case|request)|complaint) (?:bana\w*|kh[ou]l\w*|karo|kar do|raise|book|register)|"
                   r"(?:need|want|open|create|raise) (?:a )?(?:support )?(?:ticket|case))\b|"
                   r"(?:टिकट|शिकायत).{0,12}(?:बन|खोल|चाहिए|दर्ज कर)|एजेंट से बात")
 INFO = pattern(r"\b(?:how (?:do|can|to|should)|where|what|who|when|which|policy|procedure|kaise|kaha|kidhar|kisko)\b|कैसे|कहाँ|कौन|नीति")
@@ -62,9 +62,15 @@ def private_request(text):
                 and not PUBLIC.search(text) and not ISSUE.search(text))
 
 
-def explicit(text):
+def allows_escalation_offer(text):
+    """Veto refusals and informational questions even after model routing."""
     wants_help = re.search(r"\b(?:want|need|khulwana|karwana)\b", text, re.I)
-    return bool(REQUEST.search(text) and not REFUSE.search(text) and (wants_help or not INFO.search(text)))
+    return not REFUSE.search(text) and (bool(wants_help) or not INFO.search(text))
+
+
+def explicit(text):
+    # Offline routing needs positive evidence of a request.
+    return bool(REQUEST.search(text)) and allows_escalation_offer(text)
 
 
 def resolved(text):

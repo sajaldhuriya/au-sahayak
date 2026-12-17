@@ -1,6 +1,5 @@
 import json
 import math
-import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,6 +7,8 @@ from typing import List, Optional, Tuple
 from fastembed import TextEmbedding
 
 from app.config import settings
+from app.guardrails.input_guard import sanitize_pii
+from app.operations import operational
 from app.support.models import EscalationPayload, TicketCluster, TicketStatus
 
 
@@ -35,13 +36,12 @@ class TicketClusterManager:
     ):
         default_db = settings.PARENT_DB_PATH.parent / "support_ops.db"
         self.db_path = db_path or getattr(settings, "SUPPORT_DB_PATH", default_db)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.dense_model = dense_model or TextEmbedding(model_name=settings.DENSE_MODEL_NAME)
         self.similarity_threshold = similarity_threshold
         self._init_db()
 
     def _init_db(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with operational(self.db_path) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ticket_clusters (
@@ -71,20 +71,24 @@ class TicketClusterManager:
         Matches the escalation against existing open/in-progress clusters.
         Returns (TicketCluster, is_new_cluster).
         """
+        payload = payload.model_copy(update={
+            key: sanitize_pii(getattr(payload, key))[0]
+            for key in ("category", "issue_summary", "user_query")
+        })
         text_to_embed = f"{payload.category}: {payload.issue_summary} | {payload.user_query}"
         incoming_vec = self._embed_text(text_to_embed)
-        now = _utc_now()
-
-        with sqlite3.connect(self.db_path) as conn:
+        # Serialize the read/merge/write across workers, after embedding.
+        with operational(self.db_path, write="tickets") as conn:
+            now = _utc_now()
             rows = conn.execute(
                 """
                 SELECT cluster_id, canonical_title, issue_summary, category, status,
                        ticket_count, centroid_json, sample_queries_json, session_ids_json,
                        page_urls_json, staff_resolution, kb_point_id, created_at, updated_at
                 FROM ticket_clusters
-                WHERE status IN (?, ?)
+                WHERE status IN (?, ?) AND category = ?
                 """,
-                (TicketStatus.OPEN.value, TicketStatus.IN_PROGRESS.value),
+                (TicketStatus.OPEN.value, TicketStatus.IN_PROGRESS.value, payload.category),
             ).fetchall()
 
             best_row = None
@@ -109,17 +113,8 @@ class TicketClusterManager:
                 ]
 
                 samples: List[str] = json.loads(best_row[7])
-                if payload.user_query not in samples and len(samples) < 10:
-                    samples.append(payload.user_query)
-
                 sessions: List[str] = json.loads(best_row[8])
-                if payload.session_id not in sessions:
-                    sessions.append(payload.session_id)
-
                 urls: List[str] = json.loads(best_row[9])
-                if payload.current_url and payload.current_url not in urls:
-                    urls.append(payload.current_url)
-
                 conn.execute(
                     """
                     UPDATE ticket_clusters
@@ -163,9 +158,8 @@ class TicketClusterManager:
 
             # Create a brand-new cluster
             cluster_id = f"TKT-{uuid.uuid4().hex[:8].upper()}"
-            samples = [payload.user_query]
-            sessions = [payload.session_id]
-            urls = [payload.current_url] if payload.current_url else []
+            # Only the screened issue summary and aggregate count are needed.
+            samples, sessions, urls = [], [], []
 
             conn.execute(
                 """
@@ -211,7 +205,7 @@ class TicketClusterManager:
             )
 
     def list_clusters(self, status: Optional[TicketStatus] = None) -> List[TicketCluster]:
-        with sqlite3.connect(self.db_path) as conn:
+        with operational(self.db_path) as conn:
             if status:
                 rows = conn.execute(
                     """

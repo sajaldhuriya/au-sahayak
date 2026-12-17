@@ -1,15 +1,17 @@
-import hmac
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app.api.staff import staff
+from app import provider_budget
 from app.config import settings
+from app.operations import operational
 from app.guardrails.input_guard import sanitize_pii, validate_user_input
 from app.ingestion.pipeline import run_ingestion_pipeline
 from app.ingestion.refresh import index_lock
@@ -17,17 +19,6 @@ from app.retrieval.web_search_tool import is_au_bank_url
 from app.schemas import IngestionStats
 from app.support.known_issues_kb import ClusterNotFoundError
 from app.support.models import PromoteKBRequest, TicketStatus
-
-
-def staff(request: Request, response: Response):
-    response.headers["Cache-Control"] = "no-store"
-    if not settings.ADMIN_SECRET_KEY:
-        raise HTTPException(503, "Configure ADMIN_SECRET_KEY in the project .env file.")
-    expected = "Bearer " + settings.ADMIN_SECRET_KEY
-    if not hmac.compare_digest(
-        request.headers.get("authorization", "").encode(), expected.encode()
-    ):
-        raise HTTPException(401, "Check your staff key.")
 
 
 router = APIRouter(
@@ -62,7 +53,7 @@ class Schedule(BaseModel):
 
 def clean_cluster(cluster):
     data = cluster.model_dump(exclude={"session_ids", "sample_queries", "page_urls"})
-    for key in ("canonical_title", "issue_summary", "staff_resolution"):
+    for key in ("canonical_title", "issue_summary", "category", "staff_resolution"):
         if data[key]:
             data[key] = sanitize_pii(data[key])[0]
     return data
@@ -74,26 +65,36 @@ def list_ticket_clusters(request: Request, status: Optional[TicketStatus] = None
     return [clean_cluster(c) for c in manager.list_clusters(status=status)]
 
 
+@router.get("/health")
+def service_health(request: Request):
+    return request.app.state.monitor.report()
+
+
 @router.get("/board")
 def board(request: Request):
     app = request.app.state
+    report = app.monitor.report()
+    if not all(report["checks"].get(key) for key in ("operations", "ingestion")):
+        raise HTTPException(503, "Dashboard storage unavailable.", headers={"Retry-After": "15"})
     searcher = app.workflow.nodes.retriever.searcher
     try:
         count = searcher.client.count(searcher.collection_name, exact=True).count
     except Exception:
         count = None
-    with sqlite3.connect(
+    with closing(sqlite3.connect(
         settings.STATE_DB_PATH.as_uri() + "?mode=ro", uri=True
-    ) as conn:
+    )) as conn:
         records, indexed = conn.execute(
             "SELECT COUNT(*), MAX(updated_at) FROM ingestion_state"
         ).fetchone()
     return dict(
+        health=report,
         collection=searcher.collection_name,
         vectors=count,
         records=records,
         indexed=indexed,
         refresh=app.refresh.snapshot(),
+        budgets=provider_budget.snapshot(),
         clusters=list_ticket_clusters(request),
         metrics=app.telemetry.summarize(app.semantic_cache.stats()),
     )
@@ -123,7 +124,7 @@ def update_cluster_status(
     note = body.resolution.strip()
     if body.status == TicketStatus.RESOLVED and (not note or sanitize_pii(note)[1]):
         raise HTTPException(400, "Add a resolution without personal information.")
-    with ticket_lock, sqlite3.connect(db_path) as conn:
+    with ticket_lock, operational(db_path, write="tickets") as conn:
         cur = conn.execute(
             """UPDATE ticket_clusters SET status=?, updated_at=?, staff_resolution=?
                WHERE cluster_id=? AND updated_at=? AND status!='promoted_to_kb'""",
@@ -167,7 +168,7 @@ def promote_cluster_to_kb(req: PromoteKBRequest, request: Request):
                 400, "Review the public text and remove sensitive information."
             )
     with exclusive(), ticket_lock:
-        with sqlite3.connect(promoter.support_db_path) as db:
+        with operational(promoter.support_db_path) as db:
             row = db.execute(
                 "SELECT status FROM ticket_clusters WHERE cluster_id=?",
                 (req.cluster_id,),

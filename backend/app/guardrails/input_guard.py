@@ -32,14 +32,22 @@ CODE_LABEL = r"(?:o[ .-]?t[ .-]?p|cvv2?|cvc|m?pin|ओटीपी|सीवी�
 LINK = r"\s*(?:[:=-]\s*)?(?:(?:is|hai|है)\s*)?(?:[:=-]\s*)?"
 CODE = r"\d(?:[ \t.-]?\d){2,7}(?!\d)"
 PHONE_LABEL = r"(?:phone|mobile|contact|मोबाइल|फोन|फ़ोन)(?:\s*(?:number|no\.?|नंबर|नम्बर))?"
-PHONE = r"(?:[+]?91[ -]?)?\d(?:[ -]?\d){9}(?!\d)"
-INVISIBLE = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
+PHONE = r"(?:[+]?91[ .-]?)?\d(?:[ .-]?\d){9}(?!\d)"
+INVISIBLE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 PII_PATTERNS = [
+    (re.compile(r"(?<!\w)(?:bearer\s+(?=\S{12,})|authorization\s*[:=]\s*(?:bearer\s+)?|(?:session[ _-]?token|refresh[ _-]?token|client[ _-]?secret)"
+                r"\s*(?:[:=]|is\b)\s*)[^\s,;]{6,}", re.I), "[REDACTED_SECRET]"),
+    (re.compile(r"(?<!\w)(?:account|a/c|acct|खाता|खाते)\s*(?:#|:|=|is\b|hai\b|है)?\s*"
+                r"\d(?:[ .-]?\d){5,19}(?!\d)", re.I), "[REDACTED_ACCOUNT]"),
+    (re.compile(r"(?<!\w)(?:pan(?:\s*(?:card|number|no\.?))?|पैन)" + LINK +
+                r"(?:[A-Z][ .-]?){5}(?:\d[ .-]?){4}[A-Z](?!\w)", re.I), "[REDACTED_PAN]"),
+    (re.compile(rf"(?<!\w){CODE_LABEL}\s*(?:number|code|no\.?|नंबर|है|#){LINK}{CODE}", re.I),
+     "[REDACTED_SECRET]"),
     (re.compile(r"(?<!\w)(?:sk-|gsk_|ghp_|github_pat_)[a-zA-Z0-9_-]{12,}"), "[REDACTED_SECRET]"),
     (re.compile(r"(?<!\w)(?:account|a/c|acct|customer|खाता|खाते|ग्राहक)\s*"
                 r"(?:number|no\.?|id|नंबर|संख्या|क्रमांक|नम्बर)" + LINK +
                 r"\d(?:[ .-]?\d){4,19}(?!\d)", re.I), "[REDACTED_ACCOUNT]"),
-    (re.compile(r"(?<!\w)(?:api[ _-]?key|access[ _-]?token|secret[ _-]?key)\s*"
+    (re.compile(r"(?<!\w)(?:api[ _-]?key|access[ _-]?token|secret[ _-]?key|x-csrf-token|cookie)\s*"
                 r"(?:[:=]|is\b|hai\b|है)\s*\S{6,}", re.I), "[REDACTED_SECRET]"),
     (re.compile(r"(?<![\w.+%-])[\w.+%-]+@[\w-]+(?:\.[\w-]+)+", re.I), "[REDACTED_EMAIL]"),
     (re.compile(r"(?<![\w.+%-])[\w.+%-]{2,}@[\w-]{2,}(?![\w-])"), "[REDACTED_PAYMENT_ID]"),

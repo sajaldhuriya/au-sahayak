@@ -1,14 +1,14 @@
+import html
 import re
 from collections import Counter
 from typing import List
-from app.retrieval.web_search_tool import WebSearchHit, is_au_bank_url
+from app.retrieval.web_search_tool import WebSearchHit, is_au_bank_url, strip_markup
 from app.schemas import HydratedParent
 
 INDIRECT_INJECTION_RE = re.compile(
     r"(ignore\s+previous\s+instructions|system\s*:\s*|assistant\s*:\s*|<script.*?>.*?</script>)",
     re.IGNORECASE | re.DOTALL,
 )
-HTML_TAG_RE = re.compile(r"<[^>]+>")
 MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 PAGE_LABEL_RE = re.compile(r"(?im)^\s*(?:\[Page:[^\n]*\]|Page:[^\n]*|Section:[^\n]*)\s*$")
 SEPARATOR_RE = re.compile(r"(?m)^\s*(?:-{3,}|={3,})\s*$")
@@ -19,11 +19,25 @@ NAVIGATION_RE = re.compile(
 )
 
 
+def complete_excerpt(text: str, limit: int) -> str:
+    """Stop before an incomplete row or sentence, including its numeric conditions."""
+    if len(text) <= limit:
+        return text
+    boundaries = re.finditer(r"\n|(?<=[!?।])\s+|(?<!\bRs)(?<!\bNo)\.(?=\s)", text, re.I)
+    end = 0
+    for match in boundaries:
+        if match.end() > limit:
+            break
+        end = match.end()
+    return text[:end].rstrip()
+
+
 def clean_context_text(text: str, max_chars: int = 2000) -> str:
-    cleaned = INDIRECT_INJECTION_RE.sub("[FILTERED]", text or "")
-    cleaned = HTML_TAG_RE.sub(" ", cleaned)
+    decoded = html.unescape(text or "")
+    cleaned = strip_markup(INDIRECT_INJECTION_RE.sub("[FILTERED]", decoded))
+    cleaned = INDIRECT_INJECTION_RE.sub("[FILTERED]", cleaned)
     cleaned = MULTI_NEWLINE_RE.sub("\n\n", cleaned).strip()
-    return cleaned[:max_chars]
+    return complete_excerpt(cleaned, max_chars)
 
 
 def readable_excerpt(text: str) -> str:
@@ -44,12 +58,12 @@ def readable_excerpt(text: str) -> str:
             blocks.append("\n".join(lines))
             continue
         content = " ".join(lines)
-        if len(content) >= 40 or (len(lines) > 1 and any(len(line) >= 25 for line in lines)):
+        if len(content) >= 40 or (len(lines) > 1 and any(len(line) >= 25 for line in lines)) or re.search(r"\d|[₹%<>≤≥]|\b(?:nil|free|waived)\b", content, re.I):
             blocks.append(content)
     return "\n\n".join(blocks)
 
 
-def select_relevant_sections(text: str, query: str) -> str:
+def select_relevant_sections(text: str, query: str, limit: int = 2200) -> str:
     def tokens(value: str) -> set[str]:
         return {word[:-1] if len(word) > 4 and word.endswith("s") else word
                 for word in re.findall(r"\w+", value.lower())}
@@ -73,7 +87,7 @@ def select_relevant_sections(text: str, query: str) -> str:
     # footnote from an unrelated section above the selected answer.
     priority = sorted(range(len(sections)), key=relevance, reverse=True)
     chosen = []
-    remaining = 2200
+    remaining = limit
     for i in priority:
         if len(chosen) >= 5 or remaining < 50:
             break
@@ -84,12 +98,12 @@ def select_relevant_sections(text: str, query: str) -> str:
             if chosen:
                 continue
             lines = section.splitlines()
-            if len(lines) > 1:
-                heading = lines[0][:180]
-                row = max(lines[1:], key=lambda line: len(tokens(line) & terms))
-                section = heading + "\n" + row
-            if len(section) > remaining:
-                section = section[:remaining].rsplit(" ", 1)[0]
+            if len(lines) > 1 and len(lines[0]) <= 180:
+                best = max(range(1, len(lines)), key=lambda k: len(tokens(lines[k]) & terms))
+                section = "\n".join([lines[0], *lines[best:]])
+            section = complete_excerpt(section, remaining)
+            if not section:
+                continue
         chosen.append(section)
         remaining -= len(section) + 2
         j = i + 1
@@ -117,6 +131,8 @@ def table_context(text: str, query: str, limit: int = 5200) -> str:
         if level:
             headings = {k: v for k, v in headings.items() if k < level}
             headings[level] = title
+        else:
+            body = block.strip()
         if not body.strip():
             continue
         row = "\n".join([*headings.values(), body.strip()])
@@ -134,11 +150,19 @@ def table_context(text: str, query: str, limit: int = 5200) -> str:
 def sanitize_retrieved_parents(parents: List[HydratedParent], query: str = "") -> List[HydratedParent]:
     sanitized: List[HydratedParent] = []
     for p in parents:
-        structured = ".pdf" in p.url.casefold() and len(re.findall(r"(?m)^##+\s+", p.full_text)) >= 2
-        body = table_context(p.full_text, query) if structured else select_relevant_sections(p.full_text, query)
+        pdf = ".pdf" in p.url.casefold()
+        source = PAGE_LABEL_RE.sub("", p.full_text).strip() if pdf else p.full_text
+        structured = pdf and (len(source) <= 5200 or bool(re.search(r"(?m)^##+\s+", source)))
+        if structured:
+            body = table_context(source, query)
+        elif pdf:
+            # Allow the full PDF budget for plain-text sections too.
+            body = select_relevant_sections(source, query, limit=5200)
+        else:
+            body = select_relevant_sections(source, query)
         copy_item = p.model_copy(
             update={
-                "full_text": clean_context_text(body, max_chars=5200 if structured else 2200),
+                "full_text": clean_context_text(body, max_chars=5200 if pdf else 2200),
                 "matched_child_text": "" if structured else clean_context_text(p.matched_child_text, max_chars=800),
             }
         )

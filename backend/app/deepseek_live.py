@@ -2,6 +2,7 @@
 import json
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from importlib.util import find_spec
 from time import perf_counter
 from typing import Literal
@@ -11,9 +12,31 @@ from langchain_core.messages import AIMessage
 from pydantic import BaseModel, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from app.config import PROJECT_ROOT
+from app.config import PROJECT_ROOT, USE_LOCAL_ENV
+from app import provider_budget
 from app.llm_resilience import ModelUnavailable
 from app.observability import event, usage
+
+
+@lru_cache(maxsize=32)
+def _schema_prompt(schema: type[BaseModel]) -> str:
+    """Cache static schema instructions only. Preserve all fields and constraints."""
+    definition = schema.model_json_schema()
+
+    def trim_titles(node):
+        if not isinstance(node, dict):
+            return
+        node.pop("title", None)
+        for key in ("properties", "$defs"):
+            for child in node.get(key, {}).values():
+                trim_titles(child)
+        trim_titles(node.get("items"))
+        for key in ("anyOf", "oneOf", "allOf"):
+            for child in node.get(key, []):
+                trim_titles(child)
+
+    trim_titles(definition)
+    return json.dumps(definition, ensure_ascii=False, separators=(",", ":"))
 
 
 def _ms(seconds):
@@ -44,12 +67,16 @@ class _Pool:
         with ExitStack() as stack:
             for attempt, seconds in enumerate((1.5, 6.0)):
                 checkpoint()
+                payload = options["json"]
+                inputs = len(json.dumps(payload["messages"], ensure_ascii=False).encode()) + 128
+                stack.enter_context(provider_budget.admission("deepseek", inputs, payload["max_tokens"]))
                 try:
                     response = stack.enter_context(self.client.stream(
                         "POST", "https://api.deepseek.com/chat/completions",
                         timeout=httpx.Timeout(25, connect=seconds), **options))
                     break
                 except httpx.ConnectTimeout:
+                    provider_budget.record_usage(0, 0, 0)
                     if attempt:
                         raise
                     event("deepseek.connect", "timeout", retry_count=1)
@@ -90,7 +117,8 @@ class _Timing:
 
 
 class LiveSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env" if USE_LOCAL_ENV else None,
+                                      hide_input_in_errors=True, extra="ignore")
     LIVE_CHAT_PROVIDER: Literal["groq", "deepseek"] = "deepseek"
     DEEPSEEK_API_KEY: SecretStr = SecretStr("")
 
@@ -123,8 +151,7 @@ class DeepSeekLive:
         payload = {"model": self.model, "messages": turns, "temperature": 0.1,
                    "max_tokens": 1500, "thinking": {"type": "disabled"}}
         if self.schema:
-            turns[0]["content"] += "\nReturn only one JSON object matching this JSON Schema:\n" + json.dumps(
-                self.schema.model_json_schema(), ensure_ascii=False)
+            turns[0]["content"] += "\nReturn only one JSON object matching this JSON Schema:\n" + _schema_prompt(self.schema)
             payload["response_format"] = {"type": "json_object"}
         # Stream internally for time-to-first-content. The graph only receives
         # the complete result and still performs all existing grounding checks.

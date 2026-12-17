@@ -61,7 +61,7 @@ class AUSahayakWorkflow:
         builder.add_conditional_edges(
             "classify_turn",
             self.nodes.route_after_classification,
-            {"conversation": "conversation", "cache": "use_cached_answer",
+            {"conversation": "conversation", "cache": "use_cached_answer", "offer_support": "diagnostic_question",
              "retrieve": "retrieve_and_sanitize", "direct": END},
         )
         builder.add_conditional_edges(

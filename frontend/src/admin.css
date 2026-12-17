@@ -648,3 +648,14 @@
   color: #5f367e;
   text-decoration: underline;
 }
+
+.ab-budgets { margin: 18px 0; }
+.ab-budget-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 16px 36px;
+  margin-top: 14px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.ab-budget-grid .ab-line { margin-top: 6px; flex-wrap: wrap; }

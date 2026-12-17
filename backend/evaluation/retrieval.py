@@ -309,6 +309,92 @@ def anchor_targets(refs):
     return {r["evidence"] + "-" + str(r["anchor_number"]): r["points"] for r in refs}
 
 
+def selective_replay(directory, fingerprint, ingestion, eligible):
+    """Compare rankings from a single frozen pool. No model or database calls."""
+    import math
+
+    for path in sorted(directory.glob("retrieval_combined_*.json"), reverse=True):
+        source = json.loads(path.read_text(encoding="utf8"))
+        if (source["workbook_sha256"] != fingerprint or source["collection"] != COLLECTION
+                or source["ingestion_run"] != ingestion):
+            continue
+        saved = {r["case"]: r for r in source["rows"]}
+        if len(saved) == len(source["rows"]) and eligible.keys() <= saved.keys():
+            break
+    else:
+        raise ValueError("No matching combined retrieval report covers this selection")
+
+    # The older combined format stored record metadata for the final ten only.
+    # Join metadata by point ID, never borrow order or scores from another run.
+    rewrite = json.loads((directory / Path(source["rewrite_source"]).name).read_text(encoding="utf8"))
+    for key in ("collection", "ingestion_run", "workbook_sha256", "model", "prefetch_per_branch"):
+        if rewrite[key] != source[key]:
+            raise ValueError(f"Incompatible rewrite snapshot: {key}")
+    records = {}
+    for report in (source, rewrite):
+        for row in report["rows"]:
+            for hit in row["top10"]:
+                if records.setdefault(hit["id"], hit["record"]) != hit["record"]:
+                    raise ValueError("Conflicting record metadata")
+
+    pairs = []
+    for cid, refs in eligible.items():
+        row = saved[cid]
+        pool, ranked = row["rrf_ids"], row["reranked_ids"]
+        ms = row["rerank_ms"]
+        if (row["targets"] != anchor_targets(refs) or row["approved"] != refs[0]["approved"]
+                or len(set(pool)) != len(pool) or Counter(pool) != Counter(ranked)
+                or [h["id"] for h in row["top10"]] != ranked[:10]
+                or bool(pool) != bool(row["rewritten_query"])
+                or (pool and (ms is None or not math.isfinite(ms) or ms < 0))):
+            raise ValueError(f"Invalid paired evidence for {cid}")
+        if any(not records.get(pid) for pid in pool[:2]):
+            raise ValueError(f"Cannot identify leading records for {cid}")
+        selective = len(pool) >= 2 and records[pool[0]] != records[pool[1]]
+        pair = {key: row[key] for key in ("case", "approved", "language", "format", "rewrite_status")}
+        pair["candidates"] = len(pool)
+        for policy, apply in (("rrf", False), ("selective", selective), ("always", bool(pool))):
+            cost = ms if apply else 0
+            pair[policy] = dict(**rank_scores(ranked if apply else pool, row["targets"]),
+                                reranked=apply, rerank_ms=cost, embedding_ms=row["embedding_ms"],
+                                search_ms=row["search_ms"],
+                                latency_ms=row["latency_ms"] - (ms or 0) + cost)
+        pairs.append(pair)
+
+    def summary(rows):
+        result = {}
+        for policy in ("rrf", "selective", "always"):
+            arm = [p[policy] for p in rows]
+            diffs = [p[policy]["rr_at_10"] - p["rrf"]["rr_at_10"] for p in rows]
+            result[policy] = dict(**retrieval_summary(arm), calls=sum(r["reranked"] for r in arm),
+                                  rerank_seconds=round(sum(r["rerank_ms"] for r in arm)/1000, 3),
+                                  improved=sum(d > 0 for d in diffs), worsened=sum(d < 0 for d in diffs))
+        return result
+
+    cohorts = {}
+    for flag, label in ((False, "diagnostic"), (True, "approved")):
+        rows = [p for p in pairs if p["approved"] == flag]
+        if not rows:
+            continue
+        cohorts[label] = {"overall": summary(rows)}
+        for field in ("language", "format"):
+            cohorts[label][field] = {key: summary([p for p in rows if p[field] == key])
+                                     for key in sorted({p[field] for p in rows})}
+        for policy, stats in cohorts[label]["overall"].items():
+            print(label, policy, stats)
+
+    run = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    output = dict(method="selective", run_id=run, source=path.name, workbook_sha256=fingerprint,
+                  ingestion_run=ingestion, collection=COLLECTION, reranker=source["reranker"],
+                  candidate_depth=source["candidate_depth"], new_llm_calls=0,
+                  rule="Rerank when the first two RRF points have distinct record IDs",
+                  latency="Estimated from shared combined timings minus skipped reranking",
+                  cohorts=cohorts, rows=pairs)
+    dest = directory / f"retrieval_selective_{run}.json"
+    dest.write_text(json.dumps(output, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf8")
+    print(dest)
+
+
 def evaluate(book, groups, evidence, fingerprint, args):
     directory = book.parent / "results"
     labels, excluded, report = load_labels(directory, fingerprint, groups, evidence, args)
@@ -327,6 +413,8 @@ def evaluate(book, groups, evidence, fingerprint, args):
     print("Excluded", dict(excluded), "unavailable strict targets", unavailable)
     if not eligible:
         raise ValueError("No complete indexed evidence for the selected cases")
+    if args.command == "selective":
+        return selective_replay(directory, fingerprint, report["run_id"], eligible)
     os.environ["HF_HUB_OFFLINE"] = "1"
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from app.config import settings

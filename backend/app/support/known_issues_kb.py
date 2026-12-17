@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.config import settings
+from app.operations import operational
 from app.ingestion.embedder import HybridEmbedder
 from app.ingestion.qdrant_sync import QdrantSync
 from app.schemas import ChildChunk
@@ -34,7 +35,7 @@ class KnownIssuesKBPromoter:
         self.qdrant = qdrant or QdrantSync()
 
     def promote_cluster_to_kb(self, req: PromoteKBRequest) -> TicketCluster:
-        with sqlite3.connect(self.support_db_path) as conn:
+        with operational(self.support_db_path, write="tickets") as conn:
             row = conn.execute(
                 """
                 SELECT cluster_id, canonical_title, issue_summary, category, status,

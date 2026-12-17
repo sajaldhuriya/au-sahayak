@@ -8,6 +8,8 @@ from app.config import settings
 
 
 def _values():
+    if settings.AU_ENV != "local":
+        return {}
     return dotenv_values(settings.PROJECT_ROOT / ".env", interpolate=False)
 
 
@@ -67,7 +69,7 @@ def export(turn):
         parent = parents.get(e.parent_span_id)
         ctx = trace.set_span_in_context(parent, Context()) if parent else Context()
         attrs = {"au.trace_id": turn.trace_id, "au.outcome": e.outcome,
-                 "au.turn_key": hashlib.sha256(turn.turn_id.encode()).hexdigest()[:16]}
+                 "au.turn_key": turn.turn_id}
         for key in ("model", "provider", "prompt_version", "error"):
             if e.details.get(key):
                 attrs["au."+key] = e.details[key]
@@ -86,7 +88,7 @@ def export(turn):
             fields = {"au."+k: v for k, v in e.details.items()
                       if type(v) in (float, int, bool) or k in (
                           "model", "provider", "error", "kind", "reason", "scope", "source",
-                          "expected_ids", "returned_ids", "rejected_ids", "page_url",
+                          "expected_ids", "returned_ids", "rejected_ids",
                       ) and isinstance(v, str)}
             if fields or e.stage.startswith(("safety.", "guardrail.", "grounding", "web.")):
                 parents[e.parent_span_id].add_event(e.stage, {"au.outcome": e.outcome, **fields},

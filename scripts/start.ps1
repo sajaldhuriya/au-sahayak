@@ -54,9 +54,12 @@ if (-not $collection -or $collection.result.points_count -lt 1) { throw "The $co
 Write-Host "Qdrant $collectionName has $($collection.result.points_count) points."
 
 $health = Get-LocalJson "$backendUrl/health"
+if (-not $health -and (Get-LocalJson "$backendUrl/health/live")) {
+    throw 'The API is running but not ready. Inspect /health before restarting.'
+}
 if (-not $health) {
     Start-Process -FilePath $python -WorkingDirectory $backend -WindowStyle Hidden `
-        -ArgumentList '-m','uvicorn','app.main:app','--host','127.0.0.1','--port','8001' `
+        -ArgumentList '-m','uvicorn','app.main:app','--host','127.0.0.1','--port','8001','--no-proxy-headers' `
         -RedirectStandardOutput (Join-Path $logs 'backend.out.log') `
         -RedirectStandardError (Join-Path $logs 'backend.err.log')
 } elseif ($health.collection -ne $collectionName) {

@@ -1,9 +1,7 @@
 import hmac
 import json
 import secrets
-import sqlite3
 import time
-from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -11,6 +9,7 @@ from typing import Literal
 from fastapi import HTTPException
 
 from app.config import settings
+from app.operations import operational, postgres
 
 SESSION_TTL = 30 * 60
 TURN_TIMEOUT = 5 * 60
@@ -29,29 +28,33 @@ class ReservedTurn:
 class SessionStore:
     def __init__(self, db_path: Path | None = None):
         self.db_path = db_path or settings.SESSION_DB_PATH
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as conn:
-            conn.execute("PRAGMA journal_mode = WAL")
+        with operational(self.db_path, mappings=True, wal=True) as conn:
+            sequence = "rowid BIGINT GENERATED ALWAYS AS IDENTITY UNIQUE," if postgres() else ""
             # Legacy records never had an owner. Start owned sessions in new tables.
-            conn.executescript("""
+            conn.executescript(f"""
                 CREATE TABLE IF NOT EXISTS widget_sessions (
-                    id TEXT PRIMARY KEY, owner_hash TEXT NOT NULL, expires_at REAL NOT NULL,
+                    id TEXT PRIMARY KEY, owner_hash TEXT NOT NULL, expires_at DOUBLE PRECISION NOT NULL,
                     page_key TEXT NOT NULL, language TEXT NOT NULL,
                     diagnostic_turns INTEGER NOT NULL DEFAULT 0,
                     diagnostic_notes TEXT NOT NULL DEFAULT '[]', history TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE INDEX IF NOT EXISTS widget_sessions_expiry ON widget_sessions (expires_at);
                 CREATE TABLE IF NOT EXISTS widget_turns (
+                    {sequence}
                     id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES widget_sessions(id) ON DELETE CASCADE,
                     idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
                     question TEXT NOT NULL, page_key TEXT NOT NULL,
-                    created_at REAL NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+                    created_at DOUBLE PRECISION NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
                     answer TEXT, failure_code TEXT,
                     UNIQUE(session_id, idempotency_key)
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_widget_turn
                 ON widget_turns (session_id) WHERE status IN ('queued', 'processing');
             """)
+            if postgres():
+                conn.execute("ALTER TABLE widget_turns ADD COLUMN IF NOT EXISTS stage TEXT")
+                conn.execute("ALTER TABLE widget_turns ADD COLUMN IF NOT EXISTS first_visible_ms INTEGER")
+                return
         with self.connect(write=True) as conn:
             if not any(row["name"] == "stage" for row in conn.execute("PRAGMA table_info(widget_turns)")):
                 conn.execute("ALTER TABLE widget_turns ADD COLUMN stage TEXT")
@@ -90,14 +93,8 @@ class SessionStore:
                 raise HTTPException(404, "not_found")
             return dict(row)
 
-    @contextmanager
     def connect(self, *, write: bool = False):
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON")
-            if write:
-                conn.execute("BEGIN IMMEDIATE")
-            yield conn
+        return operational(self.db_path, write="sessions" if write else None, mappings=True)
 
     @staticmethod
     def owned(conn, session_id: str, owner_hash: str) -> dict:
@@ -159,12 +156,15 @@ class SessionStore:
     def reserve(
         self, session_id: str, owner_hash: str, key: str, fingerprint: str,
         question: str, page_key: str, reply_to: str | None, *, use_previous: bool = False,
-        support_choice: Literal["continue", "ticket"] | None = None,
+        support_choice: Literal["continue", "ticket"] | None = None, legacy_key: str | None = None,
     ) -> ReservedTurn:
         with self.connect(write=True) as conn:
             session = self.owned(conn, session_id, owner_hash)
             existing = conn.execute(
-                "SELECT * FROM widget_turns WHERE session_id = ? AND idempotency_key = ?", (session_id, key)
+                # Recognize retries from sessions started before the digest rollout.
+                "SELECT * FROM widget_turns WHERE session_id = ? AND idempotency_key IN (?, ?) "
+                "ORDER BY CASE WHEN idempotency_key = ? THEN 0 ELSE 1 END LIMIT 1",
+                (session_id, key, legacy_key, key),
             ).fetchone()
             if existing:
                 if not hmac.compare_digest(existing["fingerprint"], fingerprint):
@@ -193,14 +193,15 @@ class SessionStore:
                 if not previous:
                     raise HTTPException(404, "not_found")
             elif use_previous:
+                intent = "answer::jsonb -> 'chat' ->> 'intent'" if postgres() else "json_extract(answer, '$.chat.intent')"
                 previous = conn.execute(
-                    """SELECT question, page_key, answer FROM widget_turns
+                    f"""SELECT question, page_key, answer FROM widget_turns
                        WHERE session_id = ? AND page_key = ? AND status = 'complete' AND question <> ''
-                         AND json_extract(answer, '$.chat.intent') = 'faq_inquiry'
+                         AND {intent} = 'faq_inquiry'
                        ORDER BY rowid DESC LIMIT 1""",
                     (session_id, page_key),
                 ).fetchone()
-            count = conn.execute("SELECT COUNT(*) FROM widget_turns WHERE session_id = ?", (session_id,)).fetchone()[0]
+            count = conn.execute("SELECT COUNT(*) AS total FROM widget_turns WHERE session_id = ?", (session_id,)).fetchone()["total"]
             if count >= MAX_TURNS:
                 raise HTTPException(429, "turn_limit")
             turn_id = "t_" + secrets.token_urlsafe(24)
@@ -312,7 +313,7 @@ class SessionStore:
                     raise HTTPException(404, "not_found")
                 rows = conn.execute(
                     "SELECT * FROM widget_turns WHERE session_id = ? AND rowid < ? ORDER BY rowid DESC LIMIT ?",
-                    (session_id, cursor[0], limit),
+                    (session_id, cursor["rowid"], limit),
                 )
             else:
                 rows = conn.execute(

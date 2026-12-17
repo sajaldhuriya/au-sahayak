@@ -8,7 +8,7 @@ let browser;
 try {
   for (const channel of ['chrome','msedge',undefined]) {
     try {
-      browser = await chromium.launch({channel,headless:!interactive,timeout:8000});
+      browser = await chromium.launch({channel, chromiumSandbox: process.env.AU_ENV === 'production',headless:!interactive,timeout:8000});
       break;
     } catch { /* Try the next installed browser. */ }
   }

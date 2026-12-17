@@ -14,14 +14,15 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
-from app.config import settings
+from app.config import SECRET_KEYS, settings
+from app import provider_budget
 
 logger = logging.getLogger(__name__)
 _active = ContextVar("au_trace", default=None)
 _parent = ContextVar("au_span", default=None)
 _write_lock = threading.Lock()
 # USD per million input, cached input and output tokens. Tool charges excluded.
-RATES = {"openai/gpt-oss-120b": (0.33, 0.17, 0.71), "openai/gpt-oss-20b": (0.17, 0.09, 0.36)}
+RATES = {"deepseek-flash": provider_budget.FLASH_RATES, "openai/gpt-oss-120b": (0.33, 0.17, 0.71), "openai/gpt-oss-20b": (0.17, 0.09, 0.36)}
 _META = set(("error intent rewritten clarification model provider source digest chars number numbers "
              "rank point parent fusion rerank score page threshold count cache_used citations reason "
              "input_tokens output_tokens cached_tokens estimated_usd prompt_version scope boost "
@@ -93,10 +94,20 @@ def synthetic():
     return bool(ctx and ctx[0].mode == "evaluation" and ctx[0].case_id)
 
 
+def _redact(value):
+    for secret in (settings.ADMIN_SECRET_KEY, settings.GROQ_API_KEY, settings.QDRANT_API_KEY,
+                   settings.POSTGRES_APP_PASSWORD.get_secret_value(), *(os.getenv(k) for k in SECRET_KEYS)):
+        if secret:
+            value = value.replace(secret, "[redacted]")
+    return value
+
+
 def _safe(value):
     if not isinstance(value, str):
         return value
-    return value if _TOKEN.fullmatch(value) and not _PRIVATE.search(value) else "[redacted]"
+    if not _TOKEN.fullmatch(value) or _PRIVATE.search(value) or re.match(r"(?:https?://|[st]_[\w-]{20,})", value):
+        return "[redacted]"
+    return _redact(value)
 
 
 def event(stage, outcome="complete", duration_ms=None, *, _span=None, _parent_id=None,
@@ -110,6 +121,8 @@ def event(stage, outcome="complete", duration_ms=None, *, _span=None, _parent_id
         for key, value in details.items():
             if key not in _META:
                 continue
+            if key == "page_url":
+                continue
             if key in ("point", "parent") and isinstance(value, str):
                 try:
                     value = str(UUID(value))
@@ -121,10 +134,8 @@ def event(stage, outcome="complete", duration_ms=None, *, _span=None, _parent_id
         if synthetic() and _content:
             for key, value in _content.items():
                 if isinstance(value, str) and value:
-                    for secret in (settings.GROQ_API_KEY, settings.QDRANT_API_KEY):
-                        if secret:
-                            value = value.replace(secret, "[redacted]")
-                    fields[key] = _PRIVATE.sub("[redacted]", value)[:24000]
+                    from app.guardrails.input_guard import sanitize_pii
+                    fields[key] = _PRIVATE.sub("[redacted]", sanitize_pii(_redact(value))[0])[:24000]
         trace.events.append(Event(stage=_safe(stage), offset_ms=round((perf_counter()-start)*1000, 3),
                                   duration_ms=duration_ms, outcome=_safe(outcome), details=fields,
                                   span_id=_span, parent_span_id=_parent_id if _span else _parent.get()))
@@ -187,7 +198,7 @@ def turn_trace(turn_id, *, synthetic_case=None, folder=None):
         return
     if mode == "evaluation" and not synthetic_case:
         mode = "development"
-    trace = TurnTrace(turn_id=_safe(turn_id), started=datetime.now(timezone.utc), mode=mode,
+    trace = TurnTrace(turn_id=fingerprint(turn_id), started=datetime.now(timezone.utc), mode=mode,
                       case_id=_safe(synthetic_case) if mode == "evaluation" else None)
     token = _active.set((trace, perf_counter()))
     root = _parent.set(None)
@@ -241,8 +252,6 @@ def measured(stage, fn, *args, **details):
 
 
 def usage(model, data):
-    if not _active.get():
-        return
     try:
         data = data or {}
         inp = data.get("input_tokens", data.get("prompt_tokens"))
@@ -252,6 +261,9 @@ def usage(model, data):
                   or (data.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
         if not all(type(x) is int and x >= 0 for x in (inp, out, cached)) or cached > inp:
             raise ValueError()
+        provider_budget.record_usage(inp, out, cached)
+        if not _active.get():
+            return
         price = None
         if model in RATES:
             a, b, c = RATES[model]
@@ -263,8 +275,6 @@ def usage(model, data):
 
 
 def model_call(role, runnable, messages, *, model_name=None):
-    if not _active.get():
-        return runnable.invoke(messages)
     from langchain_core.callbacks import BaseCallbackHandler
     from langchain_core.runnables import Runnable
 
@@ -283,13 +293,22 @@ def model_call(role, runnable, messages, *, model_name=None):
               prompt_version=fingerprint(messages[0][1])):
         capture("llm.input", system=messages[0][1], user=messages[-1][1])
         try:
-            if isinstance(runnable, Runnable):
-                result = runnable.invoke(messages, config={"callbacks": [meter]})
-            else:
+            if provider == "deepseek":
                 result = runnable.invoke(messages)
-        finally:
-            if provider != "deepseek":
-                usage(model, meter.tokens)
+            else:
+                # Approximate message tokens plus structured-output schema overhead.
+                inputs = len(json.dumps(messages, ensure_ascii=False, default=str).encode()) // 3 + 1024
+                with provider_budget.admission("groq", inputs, 700):
+                    try:
+                        if isinstance(runnable, Runnable):
+                            result = runnable.invoke(messages, config={"callbacks": [meter]})
+                        else:
+                            result = runnable.invoke(messages)
+                    finally:
+                        usage(model, meter.tokens)
+        except provider_budget.BudgetBlocked as exc:
+            event("provider.limit", "blocked", provider=provider, reason=str(exc))
+            raise
         if synthetic():
             try:
                 output = result.model_dump() if isinstance(result, BaseModel) else result

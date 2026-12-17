@@ -5,7 +5,7 @@ import json
 import subprocess
 import threading
 
-from app.config import settings
+from app.config import browser_environment, settings
 from app.ingestion.pdf_extractor import MAX_BYTES
 
 
@@ -49,7 +49,7 @@ class BrowserReader:
                 if self.interactive:
                     args.append("--interactive")
                 self.proc = subprocess.Popen(
-                    args, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                    args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=browser_environment()
                 )
             timer = threading.Timer(215 if first else 45, self.proc.kill)
             timer.start()

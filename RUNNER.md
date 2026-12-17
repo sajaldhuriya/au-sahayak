@@ -166,7 +166,7 @@ Place Tesseract's `tessdata_fast/eng.traineddata` file in `data/tessdata/`, or s
 
 ## 7. Check the chatbot manually without Python
 
-Use a working copy of [AU_V2.xlsx](data/evaluation/AU_V2.xlsx). Start a fresh session for each case. Match the page and language and send follow-ups in the same session. Record the response and citations before comparing with the Cases and Evidence tabs. Use synthetic data only and never submit a real ticket. Mark unclear evidence for independent review.
+Place an approved local copy of the private workbook at `data/evaluation/AU_V2.xlsx`. Start a fresh session for each case. Match the page and language and send follow-ups in the same session. Record the response and citations before comparing with the Cases and Evidence tabs. Use synthetic data only and never submit a real ticket. Mark unclear evidence for independent review.
 
 ## 8. Phase 2 ingestion evaluation (12 metrics)
 
@@ -593,3 +593,311 @@ Review means ungraded. Missing required citations or missing consent controls ar
 Restart the API after changing the environment. Use LIVE_CHAT_PROVIDER=deepseek, DEEPSEEK_API_KEY, GROQ_API_KEY and LLM_MODEL_NAME for the backup Groq model. With DeepSeek selected, LLM_FALLBACK_MODEL_NAME is unused. GROQ_FAILOVER_ENABLED and ANSWER_CACHE_ENABLED default to true. Set either to false to disable it. Check /health for llm_provider, llm_route, fallback_configured, answer_cache_enabled and qdrant_available. These fields show local readiness, not credential validity.
 
 The answer cache is limited to eligible public FAQs after input checks. It excludes financial terms matched by policy, sensitive queries, session history, pending requests, support choices and fresh web answers. Routing still runs on cache hits. Verify a repeat in a new session with identical page and language. Use the same V2 index and parent store, private persistent operational storage, HTTPS and explicit allowed origins. See [V3 roadmap](V3_ROADMAP.md).
+
+## 20. Phase A Step 07 — Offline MiniLM comparison
+
+Run from the project root in PowerShell.
+
+```powershell
+& backend/.venv/Scripts/python.exe -B -X utf8 backend/evaluation/run.py selective
+```
+
+This reads the workbook, indexed ingestion report, combined rankings and their linked rewrite snapshot in `data/evaluation/results`. It requires matching workbook and ingestion versions. No running database, model download, provider key or Langfuse export is needed. Use `--batch Pilot` for a subset or `--approved-only` for verified rows when available.
+
+Open the newest `retrieval_selective_*.json`. For each case the runner compares the same pre-rerank IDs with the saved MiniLM order. The selective arm uses MiniLM when the leading two RRF chunks belong to different source records. The rewrite report supplies point metadata only. Empty pools remain misses. Compare diagnostic and approved results separately, including language and format breakdowns. Latency estimates include the saved rewrite and retrieval times and subtract skipped reranking. They exclude answer generation, network delivery to the user and UI rendering. Live retrieval settings are unchanged.
+
+## Phase B Step 10 — Production configuration
+
+From the repository root in PowerShell, create a private copy once.
+
+```powershell
+if (-not (Test-Path .env.production)) { Copy-Item .env.production.example .env.production }
+```
+
+Set API_DOMAIN to the API hostname without a scheme. Replace the example origin with the exact HTTPS Vercel origin in the JSON array, without a trailing slash. Use separate random secrets of at least 32 characters for ADMIN_SECRET_KEY, QDRANT_API_KEY and POSTGRES_PASSWORD. Fill DEEPSEEK_API_KEY and GROQ_API_KEY. Keep literal values without variable interpolation. Leave tracing off unless a Logfire write token is configured.
+
+Run the offline check after editing. It checks configuration only and makes no provider or database requests.
+
+```powershell
+Push-Location backend
+try { & .\.venv\Scripts\python.exe -B -m app.config ../.env.production } finally { Pop-Location }
+```
+
+Keep the private file outside Docker images and Git. Inject AU_ENV=production and backend settings into the API container. This disables local dotenv reads. Route Vercel's same-origin API requests through Caddy to backend:8000. Keep qdrant:6333 and postgres:5432 private. Map QDRANT_API_KEY to QDRANT__SERVICE__API_KEY on Qdrant. The API takes the restricted app password only. See Step 16 for database setup. Parent documents and ingestion state still use SQLite under /app/data. Mount the matching V2 files before starting.
+
+## Phase B Step 11 — Backend image
+
+Use Docker Desktop in Linux container mode or an amd64 Linux Docker host. From the project root run
+
+```powershell
+docker build --platform linux/amd64 -f backend/Dockerfile -t au-sahayak-backend:v2-step11 .
+docker run --rm --network none au-sahayak-backend:v2-step11 python -m pip check
+docker run --rm --network none --security-opt seccomp=backend/chromium-seccomp.json au-sahayak-backend:v2-step11 chromium --headless --dump-dom about:blank
+```
+
+The build downloads dependencies and BGE, BM25 and MiniLM. CPU inference loads them offline from /opt/models. Keep this path separate from /app/data. A model change requires rebuilding the image and checking compatibility with the V2 collection. The build uses backend/requirements.lock for the Linux runtime. Refresh its pins when runtime imports change, including scraper packages. Keep playwright-core aligned with frontend/package.json.
+
+The API runs as UID 10001 with one Uvicorn worker on port 8000. Provide writable storage for that UID, inject the production environment at runtime and connect Qdrant before checking /health. The image contains no live index or production secrets. Use the Compose configuration in Step 12 for the full stack.
+
+Browser refresh requires the host-side [Playwright v1.55.0 seccomp profile](https://github.com/microsoft/playwright/blob/v1.55.0/utils/docker/seccomp_profile.json) included as `backend/chromium-seccomp.json`. For Compose in the repository root, set `security_opt: ["seccomp=./backend/chromium-seccomp.json"]` on the API service. The default profile blocked Chromium namespace creation on Docker Desktop. Retest on Linux before live crawling. See [Playwright's Docker guidance](https://playwright.dev/docs/docker).
+
+## Phase B Step 12 — Production Compose
+
+Use `compose.production.yaml` explicitly. The existing `docker-compose.yml` remains for local Qdrant. Keep the production file private. Set FRONTEND_DOMAIN to the Vercel hostname without a scheme and CHAT_ALLOWED_ORIGINS to the matching single HTTPS origin. API_DOMAIN is the separate public API hostname pointing at EC2. Run the Step 10 check first. Avoid shell overrides of these settings. Use `config --quiet` to keep secrets out of terminal output.
+
+From the repository root, validate or build without starting services.
+
+```powershell
+.\backend\.venv\Scripts\python.exe scripts/deploy.py production check
+.\backend\.venv\Scripts\python.exe scripts/deploy.py production build
+```
+
+On the deployment host only, after DNS, firewall, budget and storage checks, start the stack and inspect it.
+
+```powershell
+.\backend\.venv\Scripts\python.exe scripts/deploy.py production start
+.\backend\.venv\Scripts\python.exe scripts/deploy.py production status
+.\backend\.venv\Scripts\python.exe scripts/deploy.py production health
+```
+
+- Only Caddy publishes TCP 80 and 443. The Vercel proxy must preserve Origin and same-origin browser headers. Caddy forwards the configured frontend hostname. Uvicorn trusts forwarded headers only from 192.168.245.2. Check for subnet overlap before launch. Keep that address outside the dynamic pool.
+- Compose checks /health/live independently of collection availability. Internal /health must return 200 after restore. Verify vector counts and parent links separately before routing traffic. Public routes are chat sessions and authenticated admin endpoints. Health, telemetry and docs stay private.
+- Qdrant and PostgreSQL share an internal network with the API. The one-time prepare-storage service creates the application role. The API connects with that role. Protect data volumes and keep the Compose project name stable. Use `.\backend\.venv\Scripts\python.exe scripts/deploy.py production stop` to stop without deleting named volumes.
+
+## Phase B Step 13 — Local and production storage
+
+Local development still uses the Section 1 launcher, root `.env`, local V2 files and Qdrant on port 6337. Run `powershell.exe -NoProfile -File .\scripts\start.ps1` from the project root with Docker Desktop running. Keep production variables out of the local shell. Changes to the two deployments do not sync automatically.
+
+| Production volume | Mount | Verified after replacement |
+| --- | --- | --- |
+| api_data | /app/data | Raw file, SQLite ticket and session |
+| vectors | /qdrant/storage | Dense and sparse vectors with payload |
+| postgres_data | /var/lib/postgresql/data | SQL row |
+| caddy_data | /data | Local CA certificate |
+| caddy_config | /config | Autosaved Caddy configuration |
+
+Use the same Compose project name and Docker host when recreating services. To inspect the volumes without changing them, run
+
+```powershell
+docker volume ls --filter label=com.docker.compose.project=au-sahayak-production
+```
+
+Ordinary Compose down and up retain these volumes. Avoid `down --volumes` and volume pruning on production. Keep verified backups outside the host before replacing the EC2 disk. The image supplies the models. Keep the host-side Caddyfile, browser profile and private environment file available separately.
+
+## Phase B Step 14 — Verify a V2 Qdrant backup locally
+
+With Docker Desktop and the existing V2 server on port 6337 running, pause ingestion and other collection writes. Run from the project root in PowerShell.
+
+```powershell
+& .\backend\.venv\Scripts\python.exe -B -u .\scripts\verify_snapshot.py
+Get-ChildItem "$env:LOCALAPPDATA\AU-Sahayak\backups\v2"
+```
+
+Each run creates a new collection snapshot on Qdrant and downloads it outside Git and OneDrive. Allow space for both copies and a temporary restore. The script checks the archive's SHA-256, restores it into an empty same-image container using a temporary loopback port, and compares every point with the source. It stops the disposable server and writes a matching `.verified.json` on success. The source collection is never restored over. Keep the archive private.
+
+Preserve the matching parent documents and ingestion state before the next refresh. The Qdrant archive alone cannot restore those files. If the index changes first, take a new matched set before deployment.
+
+
+## Phase B Step 15 — PostgreSQL knowledge migration rehearsal
+
+Start Docker Desktop, pause refresh and keep the SQLite databases idle. Use the Step 14 snapshot from the same revision. The pinned PostgreSQL image in Compose and the local V2 Qdrant image must already be available. From the repository root in PowerShell run
+
+```powershell
+& .\backend\.venv\Scripts\python.exe -B -u .\scripts\migrate_knowledge.py
+Get-ChildItem "$env:LOCALAPPDATA\AU-Sahayak\backups\v2"
+```
+
+The script uses the latest Step 14 verification report by default. Alternatively pass its .verified.json path as the only argument. It copies parent_chunks.db and ingestion_state.db, checks their hashes before and after, migrates to disposable PostgreSQL 17 and restores a custom-format dump into a second database. It compares all fields, checks each restored Qdrant child against the parent and ingestion point list, and verifies the Step 14 fingerprint. Expect a matching .pgdump and .knowledge.json alongside the snapshot. Outputs are never overwritten. Use a fresh Step 14 snapshot for a new revision.
+
+Keep the three artifacts and Step 14 report private and together. The dump includes knowledge tables and cache publication state only. Step 16 configures separate operational tables. The knowledge runtime switch and EC2 restore remain pending.
+
+## Phase B Step 16 — Operational storage
+
+Local development defaults to SQLite. Keep your existing local .env and Section 1 launcher. For an existing private .env.production, add `OPERATIONAL_DB=postgres` and set `POSTGRES_APP_PASSWORD` to a separate random secret of at least 32 characters. Keep POSTGRES_PASSWORD for the database administrator. Reserve au_runtime for the restricted role. Do not use it as POSTGRES_USER.
+
+Run the Step 10 preflight, then rebuild the backend and start Compose using Step 12. The prepare-storage task should exit with code 0. It creates the operations schema and provisions the runtime role. The API initializes its own tables there. Existing local chat history, tickets, cache entries and analytics stay local.
+
+```powershell
+.\backend\.venv\Scripts\python.exe scripts/deploy.py production status
+.\backend\.venv\Scripts\python.exe scripts/deploy.py production health
+```
+
+Expect `postgres True`. Check Qdrant readiness separately. The API reports storage unavailability without writing to local SQLite as a fallback. Use synthetic sessions and tickets in an isolated stack to rehearse replacement. Verify the same browser cookie, conversation history, ticket resolution, cache scope, hit count and telemetry after recreation. Back up the operations schema as well as the knowledge files before removing the host.
+
+## Phase B Step 17 — Incremental refresh recovery
+
+Use the staff dashboard to retry a failed refresh after resolving its reported error. A retry reads the latest inputs. Keep the active V2 storage volume, including the parent database, ingestion state, pending_embeddings and ingestion_state.publication.json. The journal lists affected records and points. Its presence alone does not indicate failure. The next run checks the SQLite commit receipt and discards the journal if the previous writes committed.
+
+Before index writes, the old cache remains usable. Once publication starts, cached answers stay disabled until a successful commit and revision change. After interruption, a retry can reuse saved embeddings, reconcile changed or reverted inputs and remove unfinished writes. A committed refresh interrupted before cache activation can reopen the cache on retry without embedding again. Do not manually remove the revision fence.
+
+For a repeat rehearsal, use fresh isolated volumes, synthetic sources and a private Qdrant collection. Compare the exact child IDs, parent IDs, record IDs, payload text and ingestion point lists after each retry. Check a mixed change, a no-op, missing vectors and parents, blocked stale writes and an empty snapshot. Stop the test worker before publication, after Qdrant writes, after parent writes and after the SQLite commit. Retry with identical, changed and reverted inputs. Never inject those failures into the live service.
+
+## Phase C Step 18 — HTTPS and origin checks
+
+Local development still uses Section 1. The launcher binds Uvicorn to loopback and disables proxy header interpretation. Vite preserves the original Host on port 5173. Local API docs stay available.
+
+For production set API_DOMAIN and FRONTEND_DOMAIN to distinct lowercase hostnames. Set CHAT_ALLOWED_ORIGINS to a JSON array with exactly one entry matching https:// followed by FRONTEND_DOMAIN, without a path, port or trailing slash. Use the private .env.production file and run the Step 10 validation. Rebuild before starting Step 12. Compose sets FORWARDED_ALLOW_IPS to the fixed Caddy address 192.168.245.2. Keep that address in sync with the network and startup validator if the subnet changes.
+
+Caddy redirects plain HTTP, sets a one-day HSTS policy on the API host and forwards the configured frontend host. The API checks HTTPS, Host, Origin and browser fetch metadata before routing. Use relative paths from the frontend and preserve the browser headers through Vercel. Browser writes need the approved Origin or same-origin fetch metadata. Session changes still require the CSRF token and owner cookie. The internal /health probe uses HTTP inside the network and is unavailable through Caddy.
+
+After deployment verify the HTTP redirect and certificate using the real API hostname. Through the public frontend, check a session POST returns 201, a cookie-authenticated GET returns 200, and an unapproved Origin returns 403. Verify the secure cookie remains scoped to the frontend and that no proxy caches session data. Local rehearsal used Caddy's temporary CA only.
+
+## Phase C Step 19 — Staff access
+
+Open [the local dashboard](http://localhost:5173/admin) and enter ADMIN_SECRET_KEY from the private root .env. The dashboard submits it once to POST /api/admin/session. Subsequent requests send the HttpOnly SameSite=Strict session cookie and an in-memory X-CSRF-Token. Production requires HTTPS. Direct use of the permanent key on administrative routes no longer works.
+
+Sign out to revoke the session. Sessions expire after 30 minutes even while polling. Reloading the page requires signing in again. Signing in through another tab replaces the current browser session. Restarting the single API worker ends all staff sessions. Never put the staff key into a frontend variable, URL or screenshot. After changing the key restart the backend.
+
+## Phase C Step 20 — Request limits
+
+Start the single API worker as usual with `powershell.exe -NoProfile -File .\scripts\start.ps1` from the project root. Restart an existing worker after editing `backend/app/api/limits.py`. Restarting clears staff sessions and counters.
+
+| Request group | Per IP per rolling minute | Total per rolling minute | Concurrent per IP / total |
+| --- | ---: | ---: | ---: |
+| Staff sign-in | 5 | 60 | 2 / 4 |
+| New chat sessions | 12 | 120 | 3 / 8 |
+| Chat submissions including legacy chat | 15 | 60 | 2 / 2 |
+| Event streams | 60 | 300 | 6 / 24 |
+| Index refresh, ingestion and publication | 4 | 20 | 1 / 1 |
+| Other staff and telemetry | 90 | 600 | 4 / 8 |
+| Other widget traffic | 240 | 1800 | 8 / 16 |
+
+All admitted attempts count, including invalid requests. HTTP 429 with `rate_limited` gives the remaining wait in Retry-After seconds. For `capacity_busy`, wait at least two seconds before retrying. Keep the same conversation. Only `turn_limit` requires a new conversation. Chat slots cover background generation. The existing index lock protects long-running refresh jobs after HTTP acceptance. Health probes and OPTIONS bypass these quotas.
+
+Local smoke check without model calls, using an isolated local API worker with an unused login budget. Run in PowerShell 7. Expect five 401 responses with a configured staff key, then 429. Wait 61 seconds and expect 401 again. This uses the local sign-in allowance.
+
+```powershell
+$uri = 'http://localhost:5173/api/admin/session'
+$headers = @{ Origin = 'http://localhost:5173' }
+1..6 | ForEach-Object {
+    $r = Invoke-WebRequest -Uri $uri -Method Post -Headers $headers -SkipHttpErrorCheck
+    $r.StatusCode
+    $r.Headers['Retry-After']
+}
+Start-Sleep -Seconds 61
+(Invoke-WebRequest -Uri $uri -Method Post -Headers $headers -SkipHttpErrorCheck).StatusCode
+```
+
+Use an origin in CHAT_ALLOWED_ORIGINS. For Vite use http://localhost:5173 for both the URI origin and Origin header. The API uses Uvicorn's resolved peer. Vite and shared proxies can pool clients under one address. Verify this in staging before tuning the limits. Keep one worker until quotas and staff sessions use shared storage.
+
+## Phase C Step 21 — Separate deployment credentials
+
+Local development keeps the root .env and scripts/start.ps1. Staging and production use separate hosts because both stacks bind ports 80 and 443 and reserve the same private subnet. Each has its own Compose project and named volumes. Keep each private file on its own host, outside synced folders, readable only by the deployment account (Linux mode 600). Use a trusted secrets manager for transfer. Do not paste credentials into chat, Git, Vercel, command lines or screenshots.
+
+From the repository root, use the backend Python environment with the locked dependencies. On Linux substitute the backend Python executable for the Windows path shown here.
+
+```powershell
+if (-not (Test-Path .env.staging)) { Copy-Item .env.staging.example .env.staging }
+# Fill the private file on the staging host before running this check.
+.\backend\.venv\Scripts\python.exe scripts/deploy.py staging check
+```
+
+For production follow Step 10 and run Step 12 using the production target. The wrapper accepts check, build, start, status, health and stop. It targets the default Docker engine on the deployment host. It checks the chosen file and filters inherited environment variables. Avoid raw Compose commands that print expanded settings. The backend receives credentials as runtime environment variables, visible to Docker administrators.
+
+Issue new provider keys, database passwords, staff key, Qdrant key and optional Logfire write token for each deployment. Use random hex for generated secrets and literal single-line values without dollar signs. Keep the two environment hostnames distinct from the other deployment. Preflight detects reuse only when files coexist. On separate hosts verify key separation in the provider consoles. Never copy production secrets to staging for comparison. Keep tracing off or use production mode with the matching Logfire project. Browser builds require no API credentials.
+
+Rotate exposed credentials at the issuer and update the private file. Coordinate database password changes with the existing database roles before restarting. Run check, start and health, then revoke superseded credentials. Rebuild the image after code changes.
+
+## Phase C Step 22 — Live provider budgets
+
+Open [Staff dashboard](http://localhost:5173/admin), sign in and select Overview → Provider limits. The board polls every five seconds. Warnings start at 80% and the server logs threshold crossings and rejected attempts. There are no external notifications. A request may be refused before 100% if its reservation would exceed the remainder.
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| DEEPSEEK_DAILY_CENTS | 25 | Estimated USD cents per UTC day |
+| DEEPSEEK_DAILY_REQUESTS | 500 | Attempts per UTC day |
+| DEEPSEEK_RPM | 30 | Attempts per rolling minute |
+| GROQ_DAILY_REQUESTS | 100 | Attempts per UTC day |
+| GROQ_RPM | 10 | Attempts per rolling minute |
+| GROQ_DAILY_TOKENS | 200000 | Input plus output per UTC day |
+| GROQ_TPM | 8000 | Input plus output per rolling minute |
+
+To change a limit, set its integer value in the root .env and restart the local API. Zero blocks that provider. Add these seven entries to older private deployment files from the matching example, then run the deployment check and recreate the backend. Each deployment has an independent budget. Never share keys across environments.
+
+These are live API controls. A chat can use several calls. Standalone evaluation, other processes and prior account usage are outside these counters. DeepSeek uses a conservative reservation based on prompt bytes and maximum output, then applies [Flash peak prices](https://api-docs.deepseek.com/quick_start/pricing) of $0.30 per million uncached input, $0.006 cached input and $1.20 output tokens. Check rates before launch. Groq uses a prompt estimate and reported token counts. Verify [Groq account limits](https://console.groq.com/docs/rate-limits) before deployment. Browser tool charges are outside the estimate. The provider invoice remains authoritative.
+
+The live worker stores timestamps, provider names, counts and reservations in SQLITE_DIR/provider_usage.db. The next reservation prunes entries older than 24 hours. Preserve this file across restarts. Missing usage retains the reservation. If storage fails, calls are blocked. A blocked primary may use the independently limited backup. If both budgets are unavailable, check the logs and wait for capacity. Do not delete the ledger to reset limits.
+
+## Phase C Step 23 — Local V2 recovery set
+
+Use Docker Desktop and the local V2 SQLite profile. Keep Qdrant running on 6337. Pause refresh, ticket changes, chat and other writers until verification finishes. The script checks the file inventory and live collection before and after, and rejects unfinished publications. It uses an existing verified Step 14 snapshot only if its full point fingerprint matches the current collection. When the revision changes, run Step 14 first. That separate step creates a snapshot on the server.
+
+From the project root run the following in PowerShell. Allow space for the backup and temporary databases.
+
+~~~powershell
+& .\backend\.venv\Scripts\python.exe -B -u .\scripts\backup.py
+~~~
+
+Keep the printed SHA-256 separately. Only a set with a completed manifest and trusted checksum is eligible for recovery. To repeat the isolated restore without connecting to the original databases, use the exact set name and digest from the successful run.
+
+~~~powershell
+$set = Join-Path "$env:LOCALAPPDATA\AU-Sahayak\backups\v2" (Read-Host 'Verified set name')
+$expected = Read-Host 'Saved manifest SHA-256'
+if ((Get-FileHash -LiteralPath (Join-Path $set 'manifest.json') -Algorithm SHA256).Hash -ne $expected) { throw 'Manifest mismatch' }
+& .\backend\.venv\Scripts\python.exe -B -u .\scripts\backup.py --verify $set
+~~~
+
+The recovery set includes the native Qdrant snapshot, SQLite knowledge and operational files, refresh status, fingerprint, raw JSON and PDF sources, a PostgreSQL knowledge dump and file checksums. SQLite backup runs on private copies with any WAL pages. The drill checks restored file hashes, integrity, foreign keys, full PostgreSQL rows and every vector, payload, ingestion reference and parent. It needs the recorded Docker images locally. It never promotes a restore into the running application.
+
+This host uses SQLite for sessions, tickets, cache and telemetry. The PostgreSQL dump is a migration rehearsal using copies of the knowledge tables. Once production uses PostgreSQL, take a separate native dump of the live operations schema during the same maintenance window, restore it to an isolated database and verify tables, sequences and runtime permissions before relying on it. Keep the provider ledger with the matching data volume. Never mix revisions or restore an old ledger without reconciling current provider usage.
+
+The local set contains private chat and support data in plaintext. Keep it out of Git and shared folders. Before deployment, arrange encrypted off-host storage, controlled access, retention and scheduled restore drills. Back up secrets separately. Verify recovery on a separate host before any cutover.
+
+## Phase C Step 24 — Health and recovery
+
+With the local backend running, check the process and its cached readiness separately.
+
+~~~powershell
+Invoke-RestMethod http://127.0.0.1:8001/health/live
+Invoke-RestMethod http://127.0.0.1:8001/health | ConvertTo-Json -Depth 4
+Get-Content run-logs/backend.err.log -Tail 100 | Select-String 'Service alert|Provider cooldown|Provider recovered|monitor cycle'
+~~~
+
+Compose checks the process endpoint. Keep both health URLs internal. For deployment readiness inspect /health on the private network. A running process can return HTTP 503 on readiness while storage is being restored. A 200 with degraded status means a secondary dependency or route needs attention. HTTP 503 also covers critical storage failure, no eligible generation route or results aged 60 seconds or more. Status reports do not prove model credentials, write access or answer quality.
+
+Every 15 seconds after the last cycle, the worker reads Qdrant collection metadata, parent and ingestion records, operational tables and the provider ledger. A failed check gets one retry after 250 ms. The next successful cycle clears the alert. No automatic data repairs, restarts or ticket replays occur. Check connectivity, volumes and credentials before considering restoration.
+
+Provider states use real traffic and recent budget counts. An eligible route has no known block. After cooldown one ordinary model request tests recovery. Concurrent calls can use the backup. Failed trials pause again. A budget reservation can still fail for a large request. Monitoring itself sends no prompts.
+
+Sign in to the staff dashboard for alerts. If board storage fails the UI can still read /api/admin/health with the staff session and CSRF token. Logs and dashboard alerts are local. Arrange external monitoring for total process or host failure before public launch.
+
+## Phase C Step 25 — Privacy and retention
+
+Use synthetic data only. In the local widget enter a dummy email using the reserved example.invalid domain. Verify that the assistant warns against sharing personal details, that no raw message appears in saved history and that the staff provider counters do not increase. Do not use an actual OTP, account identifier or access token. An ordinary question may invoke a paid model.
+
+The widget requires the owner cookie. Mutations also require same-origin evidence and a matching CSRF token. The staff dashboard requires a separate session and CSRF header. Private turns reject detected sensitive input before classification, search and cache reuse. New telemetry rows omit session identifiers. New ticket clusters retain screened issue summaries and the aggregate count, without separate raw query samples, session IDs or page lists. Existing ticket records are preserved.
+
+The deployment worker checks expiry every 15 minutes while running. These are proposed operational defaults subject to approval.
+
+| Data | Expiry |
+| --- | --- |
+| Widget sessions and dependent turns | Access ends 30 minutes after creation. The next sweep removes expired sessions and turns. |
+| Staff sessions | 30 minutes or immediate sign-out. In-memory only. |
+| Semantic cache and provider ledger | 24 hours |
+| Telemetry rows | 30 days |
+| App trace files | Seven days since last modification, restricted to daily JSONL files |
+| Tickets and published knowledge | No automatic deletion. Review under the approved support policy. |
+
+Local development keeps existing expiry checks and on-use cleanup. The deployment sweep is disabled locally. It does not purge unrelated files, backups, historical legacy tables, server logs or remote telemetry. Use separate retention controls for those systems. Monitor for retention sweep errors in backend logs. SQL deletion is logical removal and does not guarantee physical erasure.
+
+The API suppresses raw access logs. Application filters remove detected secrets, URLs and identifiers, and traces use a hashed turn key. The standard launcher writes to run-logs. For the Step 25 verification restart, use the newest backend-privacy-*.err.log and backend-privacy-*.out.log files. Do not publish historic logs. Review [OWASP logging guidance](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html) before enabling external log collection.
+
+## Phase D Step 26 — Review the release contents
+
+From the repository root, inspect what Git already tracks, new candidates and staged paths. These commands do not stage, commit or publish files.
+
+~~~powershell
+git status --short
+git ls-files --others --exclude-standard
+git ls-files --cached --ignored --exclude-standard
+git ls-files -- data/
+git diff --check
+git diff --cached --check
+git diff --cached --name-status
+~~~
+
+The tracked-and-ignored list should be empty. Only data/README.md should be tracked under data/. Check the staged contents again after selecting the release files. Do not print sensitive contents into shared logs. Git ignore rules do not remove previously tracked files or protect forced additions.
+
+Keep the four environment templates free of credentials. Include the backend requirements lock, Dockerfile and its ignore file, Chromium profile, Compose and Caddy configurations, frontend lockfile, application code, deployment scripts and evaluation runner. Keep private environment files, credentials, local databases, model caches, evaluation datasets, telemetry, generated reports and backup sets out of the release. A source-only checkout requires the separate V2 data setup above.
+
+Before pushing, confirm the branch, remote, author and intended tag. If a private credential ever appears in history, revoke it first and coordinate any history rewrite with the team.

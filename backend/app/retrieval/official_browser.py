@@ -1,7 +1,6 @@
 """Discover links through Google and the sitemap, then read only public AU pages."""
 import json
 import math
-import os
 import re
 import shutil
 import subprocess
@@ -13,7 +12,7 @@ import numpy as np
 from time import monotonic
 from urllib.parse import urlsplit
 
-from app.config import settings
+from app.config import browser_environment, settings
 from app.retrieval.calibration import matching_pages
 from app.graph.prompts import WEB_SELECT
 from app.observability import TurnCancelled, checkpoint, event, fingerprint, span
@@ -204,10 +203,7 @@ def _render(node, urls, interactive):
     command = [node, str(_script)] + (["--interactive"] if interactive else [])
     if _worker is None or _worker.poll() is not None or _worker.args != command:
         close_reader()
-        env = {k: v for k, v in os.environ.items() if k.upper() in {
-            "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA",
-            "APPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "DISPLAY", "XDG_RUNTIME_DIR",
-        }}
+        env = browser_environment()
         _worker = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             encoding="utf-8", env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

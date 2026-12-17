@@ -6,6 +6,8 @@ export default defineConfig(({mode}) => {
   const route = {target, changeOrigin: false};
   const proxy = {'/v1': route, '/api': route, '/health': route};
   return {
+    // This widget uses relative URLs. No environment variables belong in the client.
+    envPrefix: [],
     resolve: {dedupe: ['react', 'react-dom'], preserveSymlinks: true},
     esbuild: {jsx: 'automatic'},
     server: {host: '127.0.0.1', port: 5173, strictPort: true, proxy},

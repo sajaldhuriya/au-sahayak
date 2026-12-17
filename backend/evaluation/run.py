@@ -275,7 +275,7 @@ def report(path, export=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", nargs="?", default="check", choices=["check", "audit", "ingestion", "run", "report", "judge", "dense", "bm25", "rrf", "rerank", "rewrite", "combined", "context", "generation", "live", "live-report"])
+    parser.add_argument("command", nargs="?", default="check", choices=["check", "audit", "ingestion", "run", "report", "judge", "dense", "bm25", "rrf", "rerank", "rewrite", "combined", "selective", "context", "generation", "live", "live-report"])
     parser.add_argument("--batch", choices=["Pilot", "Main", "Website"], default=None)
     parser.add_argument("--limit", type=int, default=None, help="Maximum retrieval cases (default all), live cases or judge calls (default one)")
     parser.add_argument("--case", help="Single case ID within batch")
@@ -293,11 +293,11 @@ def main():
         parser.error("--include-pending requires generation, live or live-report without --approved-only")
     if args.command in {"generation","live","live-report"} and not args.include_pending:
         args.approved_only = True
-    if args.command not in {"dense", "bm25", "rrf", "rerank", "rewrite", "combined", "context", "generation", "live", "live-report"}:
+    if args.command not in {"dense", "bm25", "rrf", "rerank", "rewrite", "combined", "selective", "context", "generation", "live", "live-report"}:
         args.limit = 1 if args.limit is None else args.limit
         args.batch = args.batch or "Pilot"
-    if (args.index and args.command != "ingestion") or (args.approved_only and args.command not in {"dense", "bm25", "rrf", "rerank", "rewrite", "combined", "context", "generation", "live", "live-report", "ingestion"}):
-        parser.error("Use --index with ingestion and --approved-only with ingestion, dense, bm25, rrf, rerank, rewrite, combined, context or generation")
+    if (args.index and args.command != "ingestion") or (args.approved_only and args.command not in {"dense", "bm25", "rrf", "rerank", "rewrite", "combined", "selective", "context", "generation", "live", "live-report", "ingestion"}):
+        parser.error("Use --index with ingestion and --approved-only with ingestion, dense, bm25, rrf, rerank, rewrite, combined, selective, context or generation")
     if args.langfuse and args.command not in {"ingestion", "report", "dense", "bm25", "rrf", "rerank", "rewrite", "combined", "context", "generation"}:
         parser.error("Use --langfuse with ingestion, dense, bm25, rrf, rerank, rewrite, combined, context, generation or report")
     if args.command == "report":
@@ -313,7 +313,7 @@ def main():
     if args.command in {"live", "live-report"}:
         from live import evaluate_live
         return evaluate_live(BOOK, groups, evidence, fingerprint, args, replay, ORIGIN, API)
-    if args.command in {"dense", "bm25", "rrf", "rerank", "rewrite", "combined", "context", "generation"}:
+    if args.command in {"dense", "bm25", "rrf", "rerank", "rewrite", "combined", "selective", "context", "generation"}:
         from retrieval import evaluate
         return evaluate(BOOK, groups, evidence, fingerprint, args)
     if args.command == "judge":

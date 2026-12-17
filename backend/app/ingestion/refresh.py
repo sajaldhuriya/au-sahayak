@@ -13,7 +13,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from app.config import settings
+from app.config import browser_environment, settings
 from app.ingestion.pdf_queue import prepare, read, write
 from app.ingestion.browser_reader import BrowserReader
 from app.ingestion.pipeline import run_ingestion_pipeline
@@ -226,7 +226,7 @@ class RefreshManager:
                 p for p in os.get_exec_path() if p and ".venv" not in p
             )
             python = shutil.which("python", path=paths) or python
-        env = {**os.environ, "AU_REFRESH_DIR": str(raw), "PYTHONIOENCODING": "utf-8"}
+        env = {**browser_environment(), "AU_REFRESH_DIR": str(raw), "PYTHONIOENCODING": "utf-8"}
         interactive = self.state["source"] == "Manual" and settings.AU_WEB_INTERACTIVE
         env["AU_REFRESH_INTERACTIVE"] = "1" if interactive else "0"
         command = [python, "-u", "-m", "admin_scraper.fast_au_scraper"]

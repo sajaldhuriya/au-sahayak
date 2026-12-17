@@ -26,7 +26,7 @@ The local Git tag `v2.0.0-rc.1` freezes the source and documentation. The workbo
 | Drafts | Golden 149/151, retrieved 145/151 strict successes | Same writer and judge model. Three cases lacked writer inputs. |
 | Live | 140/163 cited answers, 24 structural failures, 3 technical, 178 pending review | Initial safety unavailability was 179/205. Results mix original and recovery attempts. Citation coverage is not accuracy. |
 
-The [Langfuse project](https://cloud.langfuse.com/project/cmxq713s00045ad0h930xrg1w) stores diagnostic score records. Inspect the original local reports under `data/evaluation/results` for the question, claim and trace details.
+The team’s [Langfuse workspace](https://cloud.langfuse.com/) stores diagnostic score records. Inspect the original local reports under `data/evaluation/results` for the question, claim and trace details.
 
 ## Ranked V3 corrections
 
@@ -55,13 +55,24 @@ Run independent dataset verification in parallel from day one. For each change c
 | 19 | P3 | Calibrate grading with a second model and human review. | Compare disagreement, abstention and unsupported claims on a stratified sample. |
 | 20 | P3 | Automate regression checks and operational monitoring. | Use GitHub Actions for offline gates, Langfuse for experiments and Logfire for redacted traces. |
 
+## V3 single-call small talk
+
+For a standalone greeting or other harmless social turn, the first LLM should classify the message and return the localized reply in the same structured response. Target one model call total, including the safety decision. Keep local privacy and urgent-incident checks first. Validate the reply before displaying it. No second model, retrieval, web search or ticket action is needed for a successful greeting.
+
+Use the full message and conversation context. A greeting combined with a banking question, an unresolved follow-up or an urgent report must follow the appropriate protected route. Never serve banking facts from the social reply. If the combined decision is unsafe or uncertain, withhold that reply and use the existing guarded path. Verify one-call traces in English, Hindi and Hinglish and compare safety outcomes before enabling this in production.
+
 ## Recommended V3 architecture
 
 ```mermaid
 flowchart TD
-    A[Turn and page] --> B{Privacy and safety}
+    A[Turn and page] --> B{Local privacy and urgent checks}
+    B -->|Eligible| B1{First LLM safety and intent decision}
+    B1 -->|Unsafe or urgent| C
+    B1 -->|Standalone social turn| B2[Validate same-call reply]
+    B2 -->|Valid| Z
+    B2 -->|Invalid| C
     B -->|Unsafe or urgent| C[Safe response or urgent assistance]
-    B -->|Allowed| D[Resolve conversation and cache eligibility]
+    B1 -->|Other allowed requests| D[Resolve conversation and cache eligibility]
     D --> E{Current verified cache hit?}
     E -->|Yes| F[Recheck scope and revision]
     F -->|Valid| Z[Respond]

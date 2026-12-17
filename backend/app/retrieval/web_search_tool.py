@@ -6,10 +6,10 @@ from typing import List, Tuple
 from urllib.parse import urljoin, urlsplit
 
 import httpx
-from dotenv import dotenv_values
 from pydantic import BaseModel
 
 from app.config import settings
+from app import provider_budget
 from app.llm_resilience import GroqHealth
 from app.observability import capture, event, fingerprint, span, usage
 
@@ -20,6 +20,19 @@ try:
     from ddgs import DDGS
 except ImportError:
     DDGS = None
+
+
+# Require a tag name and valid attributes. A pair of price comparisons
+# can span many lines and must never be interpreted as one HTML tag.
+_TAG = re.compile(
+    r"""<!--.*?-->|</?[a-zA-Z][\w:-]*(?:\s+[a-zA-Z_:][\w:.-]*"""
+    r"""(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>\x60]+))?)*\s*/?>""",
+    re.DOTALL,
+)
+
+
+def strip_markup(text: str) -> str:
+    return _TAG.sub(" ", text)
 
 
 def is_au_bank_url(url: str, domains: Tuple[str, ...] = AU_BANK_DOMAINS) -> bool:
@@ -53,7 +66,7 @@ class AUBankWebFallback:
         self.use_groq_browser = True
         self.page_selector = None
         self.ranker = None
-        self.interactive = dotenv_values(settings.PROJECT_ROOT / ".env", interpolate=False).get("AU_WEB_INTERACTIVE") == "1"
+        self.interactive = settings.AU_WEB_INTERACTIVE
 
     def _read_page(self, client: httpx.Client, url: str, query: str) -> tuple[str, str] | None:
         for _ in range(3):
@@ -89,7 +102,7 @@ class AUBankWebFallback:
         content = main[1] if main else source
         content = re.sub(r"<(script|style|nav|footer|header)\b[^>]*>.*?</\1>", " ", content, flags=re.I | re.S)
         content = re.sub(r"</(?:p|li|h[1-6]|tr|section|div)>|<br\s*/?>", "\n", content, flags=re.I)
-        paragraphs = [" ".join(line.split()) for line in html.unescape(re.sub(r"<[^>]+>", " ", content)).splitlines()]
+        paragraphs = [" ".join(line.split()) for line in html.unescape(strip_markup(content)).splitlines()]
         text = self._excerpt("\n".join(paragraphs), query)
         return (url, text) if text else None
 
@@ -215,7 +228,8 @@ class AUBankWebFallback:
         }
         hits = []
         try:
-            with span("llm.browser", model=settings.WEB_SEARCH_MODEL_NAME, provider="groq"):
+            with (span("llm.browser", model=settings.WEB_SEARCH_MODEL_NAME, provider="groq"),
+                  provider_budget.admission("groq", len(query.encode()) + 512, payload["max_completion_tokens"])):
                 capture("web.query", query=query)
                 data = {}
                 try:
@@ -251,6 +265,8 @@ class AUBankWebFallback:
                     hits.append(WebSearchHit(title=title, url=url, snippet=excerpt))
                     if len(hits) >= min(3, self.max_results):
                         return hits
+        except provider_budget.BudgetBlocked as exc:
+            event("provider.limit", "blocked", provider="groq", reason=str(exc))
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             if isinstance(exc, httpx.HTTPError):
                 self.health.failure(settings.WEB_SEARCH_MODEL_NAME, exc)

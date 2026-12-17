@@ -15,7 +15,11 @@ function description(error: unknown): string {
   if (!(error instanceof ChatApiError) || [0, 502, 503, 504].includes(error.status)) {
     return 'Could not connect to AU Sahayak. Check the backend connection and try again.';
   }
-  if (error.status === 429) return 'This conversation reached its turn limit. Start a new conversation.';
+  if (error.status === 429) {
+    if (error.code === 'turn_limit') return 'This conversation reached its turn limit. Start a new conversation.';
+    const reason = error.code === 'capacity_busy' ? 'The assistant is busy.' : 'Too many requests.';
+    return reason + (error.retryAfter > 0 ? ' Try again in ' + error.retryAfter + ' seconds.' : ' Try again shortly.');
+  }
   if (error.code === 'support_choice_unavailable') return 'That support choice has expired. Send a message to continue.';
   if (error.status === 409) return 'A previous question is still being processed. Try again shortly.';
   return 'The assistant could not complete this request.';

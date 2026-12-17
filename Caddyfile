@@ -1,0 +1,17 @@
+{$API_DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=86400"
+		X-Content-Type-Options "nosniff"
+		Cache-Control "no-store"
+		-Server
+	}
+	@api path /v1/chat/sessions /v1/chat/sessions/* /api/admin/*
+	handle @api {
+		reverse_proxy backend:8000 {
+			header_up Host {$FRONTEND_DOMAIN}
+			header_up -Forwarded
+			header_up -X-Real-IP
+		}
+	}
+	respond 404
+}

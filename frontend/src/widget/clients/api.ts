@@ -7,7 +7,7 @@ export type Session = {id: string; csrf: string; language: Language; pageKey: st
 type SessionPayload = {id: string; language: Language; pageContext: {pageKey: string}; expiresAt: string};
 
 export class ChatApiError extends Error {
-  constructor(readonly status: number, readonly code: string) { super(code); }
+  constructor(readonly status: number, readonly code: string, readonly retryAfter = 0) { super(code); }
 }
 
 async function request<T>(url: string, options?: RequestInit) {
@@ -19,7 +19,7 @@ async function request<T>(url: string, options?: RequestInit) {
   }
   if (!response.ok) {
     const problem = await response.json().catch(() => ({})) as {code?: string};
-    throw new ChatApiError(response.status, problem.code ?? 'request_failed');
+    throw new ChatApiError(response.status, problem.code ?? 'request_failed', Number(response.headers.get('Retry-After')));
   }
   if (response.status === 204) return {data: undefined as T, headers: response.headers};
   return {data: await response.json() as T, headers: response.headers};

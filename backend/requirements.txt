@@ -21,3 +21,6 @@ opentelemetry-api>=1.25,<2
 logfire>=3,<5
 opentelemetry-proto>=1.25,<2
 filelock>=3.12,<5
+
+# Optional for local SQLite, required by the production API
+psycopg[binary]==3.2.10

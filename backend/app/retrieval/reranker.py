@@ -20,7 +20,7 @@ class CrossEncoderReranker:
 
                 self.model = TextCrossEncoder(model_name=model_name)
             except Exception as exc:
-                logger.warning("CrossEncoder unavailable (%s); falling back to RRF scores.", exc)
+                logger.warning("CrossEncoder unavailable (%s); falling back to RRF scores.", type(exc).__name__)
                 self.enabled = False
 
     def rerank(self, query: str, candidates: List[RetrievedChild]) -> List[RetrievedChild]:

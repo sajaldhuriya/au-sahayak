@@ -56,7 +56,62 @@ type Run = {
   changed?: number;
   stats?: { child_chunks_upserted: number; stale_points_deleted: number };
 };
+type Budget = {used: Record<string, number>; limits: Record<string, number>; alerts: string[]};
+const quotaLabels: Record<string, string> = {
+  rpm: 'requests/min', requests: 'requests today', nano_usd: 'estimated spend today',
+  tpm: 'tokens/min', tokens: 'tokens today',
+};
+function ProviderUsage({budgets}: {budgets?: Record<string, Budget>}) {
+  if (!budgets?.deepseek || !budgets.groq) return <p role="alert">Provider usage unavailable.</p>;
+  return (
+    <section className="ab-card ab-budgets">
+      <h2>Provider limits</h2>
+      <small>Daily totals reset at midnight UTC. Estimates include reserved usage.</small>
+      <div className="ab-budget-grid">
+        {Object.entries(budgets).map(([name, {used, limits, alerts}]) => (
+          <div key={name}>
+            <b>{name === 'deepseek' ? 'DeepSeek' : 'Groq'}</b>
+            {Object.entries(limits).map(([key, limit]) => {
+              const format = (n: number) => key === 'nano_usd' ? '$' + (n / 1e9).toFixed(4) : fmt(n);
+              return (
+                <div className="ab-line" key={key}>
+                  <small>{quotaLabels[key]}</small>
+                  <span>{format(used[key])} / {format(limit)}</span>
+                </div>
+              );
+            })}
+            {alerts.length > 0 && (
+              <p role="alert">{alerts.some(k => used[k] >= limits[k]) ? 'Limit reached' : 'At least 80% used'}
+                {' · '}{alerts.map(k => quotaLabels[k]).join(', ')}</p>
+            )}
+            {used.pending > 0 && <small>{used.pending} awaiting confirmation or missing usage</small>}
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+type ServiceHealth = {status: string; alerts: string[]; llm_route: string};
+function ServiceNotice({health}: {health?: ServiceHealth}) {
+  if (!health || health.status === 'ok') return null;
+  const labels: Record<string, string> = {
+    vectors: 'Vector index unavailable', parents: 'Parent documents unavailable',
+    ingestion: 'Ingestion state unavailable', operations: 'Operational storage unavailable',
+    ledger: 'Provider usage storage unavailable', stale: 'Health readings are stale',
+  };
+  return (
+    <div role="alert">
+      <b>{health.status === 'unavailable' ? 'Chat unavailable' : 'Service degraded'}</b>
+      <div>{health.alerts.map(key => labels[key] || key.replaceAll('_', ' ')).join(' · ')}</div>
+      {health.llm_route === 'fallback' && <div>Groq fallback selected</div>}
+    </div>
+  );
+}
+
 type Board = {
+  health?: ServiceHealth;
+  budgets?: Record<string, Budget>;
   clusters: Ticket[];
   collection: string;
   vectors: number | null;
@@ -290,9 +345,12 @@ function Activity({ run: r }: { run: Run }) {
   );
 }
 
+class StaffAccessError extends Error {}
+
 export function Admin() {
-  const [key, setKey] = useState(''),
+  const [session, setSession] = useState<{ csrf: string; expiresAt: number }>(),
     [data, setData] = useState<Board>(),
+    [health, setHealth] = useState<ServiceHealth>(),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false);
   const [view, setView] = useState('Overview'),
@@ -304,27 +362,48 @@ export function Admin() {
   const dialog = useRef<HTMLDialogElement>(null),
     sequence = useRef(0);
   const [last, setLast] = useState('');
-  function signOut() {
+  function lock(message = '') {
     sequence.current++;
-    setKey('');
+    setSession(undefined);
     setData(undefined);
+    setHealth(undefined);
     setIssue(undefined);
     setModal('');
-    setError('');
+    setError(message);
+    setOffline(false);
+    setLast('');
     setView('Overview');
     setQuery('');
     setFilter('all');
     setBusy(false);
   }
-  async function api(token: string, path: string, method = 'GET', body?: unknown) {
+  async function signOut() {
+    if (!session) return;
+    const csrf = session.csrf;
+    lock();
+    setBusy(true);
+    try {
+      await api(csrf, 'session', 'DELETE');
+    } catch {
+      setError('Dashboard locked. Could not confirm server sign-out.');
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function api(csrf: string, path: string, method = 'GET', body?: unknown) {
     const response = await fetch('/api/admin/' + path, {
       method,
-      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      headers: { 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      redirect: 'error',
       cache: 'no-store',
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(method === 'GET' ? 12000 : 60000),
     });
     const result = await response.json().catch(() => null);
+    if (response.status === 401 || response.status === 403) {
+      throw new StaffAccessError('Staff session ended. Sign in again.');
+    }
     if (!response.ok || !result)
       throw new Error(
         typeof result?.detail === 'string'
@@ -333,29 +412,68 @@ export function Admin() {
       );
     return result;
   }
-  async function load(token: string) {
+  async function signIn(form: HTMLFormElement) {
+    const input = form.elements.namedItem('key') as HTMLInputElement;
+    setBusy(true);
+    setError('');
+    try {
+      const pending = fetch('/api/admin/session', {
+        method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+        headers: { Authorization: 'Bearer ' + input.value.trim() },
+        signal: AbortSignal.timeout(12000),
+      });
+      input.value = '';
+      const response = await pending;
+      const result = await response.json();
+      if (!response.ok || !result.csrf || !result.expiresIn)
+        throw new Error(result.detail || 'Could not sign in.');
+      setSession({csrf: result.csrf, expiresAt: Date.now() + result.expiresIn * 1000});
+      await load(result.csrf);
+    } catch (e) {
+      lock((e as Error).message);
+    } finally {
+      input.value = '';
+      setBusy(false);
+    }
+  }
+  async function load(csrf: string) {
     const id = ++sequence.current;
     try {
-      const board = await api(token, 'board');
+      const board = await api(csrf, 'board');
       if (sequence.current !== id) return;
-      setKey(token);
       setData(board);
+      setHealth(board.health);
       setOffline(false);
       setLast(new Date().toLocaleTimeString('en-IN'));
     } catch (e) {
       if (sequence.current === id) {
+        if (e instanceof StaffAccessError) return lock(e.message);
         setOffline(true);
-        if (!data) setError((e as Error).message);
+        try {
+          const report = await api(csrf, 'health');
+          if (sequence.current === id) setHealth(report);
+        } catch (probeError) {
+          if (sequence.current !== id) return;
+          if (probeError instanceof StaffAccessError) return lock(probeError.message);
+          setHealth(undefined);
+        }
       }
     }
   }
   useEffect(() => {
-    if (!key) return;
-    const timer = setInterval(() => {
-      if (!document.hidden && !busy) void load(key);
-    }, 5000);
-    return () => clearInterval(timer);
-  }, [key, busy]);
+    if (!session) return;
+    const expiry = setTimeout(() => lock('Staff session expired. Sign in again.'),
+      Math.max(0, session.expiresAt - Date.now()));
+    const { csrf, expiresAt } = session;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      if (!document.hidden && !busy && Date.now() < expiresAt) await load(csrf);
+      if (active) timer = setTimeout(poll, 5000);
+    }
+    timer = setTimeout(poll, 5000);
+    return () => { active = false; clearTimeout(expiry); clearTimeout(timer); };
+  }, [session, busy]);
   useEffect(() => {
     if (modal) dialog.current?.showModal();
     else dialog.current?.close();
@@ -365,20 +483,35 @@ export function Admin() {
     setModal(name);
   }
   async function act(path: string, method: string, body?: unknown) {
-    if (busy) return;
+    if (busy || !session) return;
+    const id = ++sequence.current;
     setBusy(true);
     setError('');
     try {
-      await api(key, path, method, body);
+      await api(session.csrf, path, method, body);
+      if (id !== sequence.current) return;
       setModal('');
       setIssue(undefined);
-      await load(key);
+      await load(session.csrf);
     } catch (e) {
-      setError((e as Error).message);
+      if (id !== sequence.current) return;
+      if (e instanceof StaffAccessError) lock(e.message);
+      else setError((e as Error).message);
     } finally {
       setBusy(false);
     }
   }
+  if (!data && session && offline)
+    return (
+      <main className="ab ab-login">
+        <section>
+          <Brand />
+          <p>Dashboard unavailable. Reconnecting…</p>
+          <ServiceNotice health={health} />
+          <button className="ab-secondary" onClick={signOut}>Sign out</button>
+        </section>
+      </main>
+    );
   if (!data)
     return (
       <main className="ab ab-login">
@@ -403,10 +536,7 @@ export function Admin() {
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              setBusy(true);
-              setError('');
-              await load(String(new FormData(e.currentTarget).get('key')).trim());
-              setBusy(false);
+              await signIn(e.currentTarget);
             }}
           >
             <label>
@@ -592,6 +722,8 @@ export function Admin() {
           </button>
         </div>
         {offline && <p role="alert">Showing the last available data. Reconnecting…</p>}
+        <ServiceNotice health={health} />
+        {overview && <ProviderUsage budgets={data.budgets} />}
         {data.vectors == null && <p role="alert">Vector storage is unavailable.</p>}
         {overview && (
           <div className="ab-metrics">

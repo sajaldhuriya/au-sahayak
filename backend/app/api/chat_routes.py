@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from app.api.chat_session_store import SESSION_TTL, ReservedTurn, SessionStore
 from app.api.telemetry_routes import TelemetryEvent
 from app.config import settings
+from app.operations import DATABASE_ERRORS
 from app.observability import event, turn_trace
 from app.graph.nodes import classify_intent, has_banking_topic
 from app.graph import dialogue
@@ -41,7 +42,7 @@ PREFIX = "/v1/chat/sessions"
 COOKIE = "au_widget"
 SUPPORT_URL = "https://www.au.bank.in/support/contact-us"
 FEES_URL = "https://www.au.bank.in/service-fee"
-POLICY_VERSION = "public-faq-v12-safety-" + PROMPT_VERSION
+POLICY_VERSION = "public-faq-v15-privacy-" + PROMPT_VERSION
 SUPPORT_CHOICES = {
     "en": ("Continue troubleshooting", "Create demo ticket"),
     "hinglish": ("Yahin troubleshoot karein", "Demo ticket banayein"),
@@ -50,7 +51,9 @@ SUPPORT_CHOICES = {
 TOKEN_RE = re.compile(r"[0-9a-f]{64}")
 FINANCIAL_QUERY = re.compile(
     r"\b(?:fees?|charges?|rates?|interest|penalt(?:y|ies)|minimum balance|monthly balance|how much|charges kya)\b|"
-    r"शुल्क|ब्याज|न्यूनतम शेष", re.IGNORECASE,
+    r"[₹$€£%％]|\b(?:inr|usd|eur|gbp|rs|rupees?|percent|per cent|bps|apr|apy|amb|aqb|mab|"
+    r"limits?|surcharges?|waivers?|tariffs?|commission|pricing|costs?|lakh[s]?|crores?)\b|"
+    r"शुल्क|ब्याज|न्यूनतम शेष|रुपये|रुपए|प्रतिशत|जुर्माना|सीमा", re.IGNORECASE,
 )
 FOLLOW_UP = re.compile(
     r"^(?:and\b|aur\b|what about\b|how about\b|और|how many[?.! ]*$|"
@@ -244,7 +247,7 @@ class SupportChoiceAction(BaseModel):
 
 class Answer(BaseModel):
     id: Identifier
-    kind: Literal["conversation", "cited_answer", "clarification", "safe_fallback"]
+    kind: Literal["conversation", "cited_answer", "clarification", "safe_fallback", "ticket_created"]
     language: Language
     text: str
     snapshotId: Identifier
@@ -290,12 +293,13 @@ def page(key: str) -> tuple[str, str]:
 
 def require_origin(request: Request) -> None:
     target = f"{request.url.scheme}://{request.url.netloc}"
-    origin = request.headers.get("origin")
+    origins = request.headers.getlist("origin")
+    sites = request.headers.getlist("sec-fetch-site")
     if (
         target not in settings.CHAT_ALLOWED_ORIGINS
-        or (origin is not None and origin != target)
-        or request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}
-        or (origin is None and request.headers.get("sec-fetch-site") != "same-origin")
+        or origins not in ([], [target])
+        or sites not in ([], ["same-origin"])
+        or (not origins and not sites)
     ):
         raise HTTPException(403, "forbidden_origin")
 
@@ -318,7 +322,7 @@ def csrf_token(token: str, session_id: str) -> str:
 
 
 def authorize(request: Request, session_id: str, *, write: bool = False) -> tuple[str, str, dict]:
-    if write:
+    if write or "origin" in request.headers or "sec-fetch-site" in request.headers:
         require_origin(request)
     token = owner_token(request)
     if token is None:
@@ -327,7 +331,8 @@ def authorize(request: Request, session_id: str, *, write: bool = False) -> tupl
     session = request.app.state.sessions.get(session_id, digest)
     if write:
         supplied = request.headers.get("x-csrf-token", "")
-        if not TOKEN_RE.fullmatch(supplied) or not hmac.compare_digest(supplied, csrf_token(token, session_id)):
+        if (len(request.headers.getlist("x-csrf-token")) != 1 or not TOKEN_RE.fullmatch(supplied)
+                or not hmac.compare_digest(supplied, csrf_token(token, session_id))):
             raise HTTPException(403, "invalid_csrf")
     return token, digest, session
 
@@ -386,8 +391,10 @@ def reserve_turn(request: Request, session_id: str, token: str, owner: str, payl
     ).hex()
     # Persist user text only after the full policy succeeds. Even a failed
     # or interrupted background job must never leave an unscreened question.
+    # The caller controls this header. Keep only a session-specific digest.
+    retry_digest = hmac.digest(bytes.fromhex(token), f"retry:{session_id}:{key}".encode(), "sha256").hex()
     reserved = request.app.state.sessions.reserve(
-        session_id, owner, key, digest, "", page_key, reply_to,
+        session_id, owner, retry_digest, digest, "", page_key, reply_to, legacy_key=key,
         use_previous=False,  # Resolve from bounded, sanitized history after the input guard.
         support_choice=support_choice,
     )
@@ -558,6 +565,23 @@ def official_citations(items: list[CitationItem]) -> list[CitationItem]:
     ]
 
 
+def cache_revision(cache):
+    try:
+        return cache.revision()
+    except DATABASE_ERRORS:
+        event("cache.lookup", "unavailable")
+        return "pending-unavailable"
+
+
+def reusable_answer(answer: str, citations: list[CitationItem]) -> bool:
+    # A public question can still produce sensitive or time-dependent evidence.
+    if not answer.strip() or not citations or FINANCIAL_QUERY.search(answer):
+        return False
+    if sanitize_pii(answer)[1]:
+        return False
+    return all(not sanitize_pii(item.model_dump_json())[1] for item in citations)
+
+
 def process_turn(state, reserved: ReservedTurn, guard: InputGuardResult,
                  reply_to: str | None, category: str | None = None) -> None:
     sessions: SessionStore = state.sessions
@@ -571,7 +595,7 @@ def process_turn(state, reserved: ReservedTurn, guard: InputGuardResult,
         return
     except Exception as exc:
         # Exception messages can contain customer data.
-        logger.error("Chat turn %s failed (%s)", turn_id, type(exc).__name__)
+        logger.error("Chat turn failed (%s)", type(exc).__name__)
         sessions.fail(turn_id)
 
 
@@ -599,7 +623,16 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
                     checked = validate_user_input(request)
                     if not (checked.blocked or checked.pii_redacted or dialogue.private_request(request)):
                         pending.append(checked.sanitized_query)
+    # Only the server-validated Continue button can reuse the last offer's search.
+    resume_search = None
+    if reserved.support_choice == "continue" and history:
+        candidate = history[-1].get("support_search")
+        if isinstance(candidate, str) and not dialogue.private_request(candidate):
+            checked = validate_user_input(candidate)
+            if not (checked.blocked or checked.pii_redacted or checked.incident):
+                resume_search = checked.sanitized_query
     for entry in history:
+        entry.pop("support_search", None)
         entry.pop("pending_requests", None)
     notes = [sanitize_pii(note)[0] for note in json.loads(session["diagnostic_notes"])]
     if category and sanitize_pii(category)[1]:
@@ -622,7 +655,8 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
         # Server-defined button labels, bound to a previously offered action.
         decision = "support_choice"
     else:
-        safety_history = state.sessions.safety_history(session["id"])
+        safety_history = [{**item, "content": sanitize_pii(item["content"])[0]}
+                          for item in state.sessions.safety_history(session["id"])]
         decision = state.workflow.nodes.screen_request(query, safety_history, parent, category)
     if decision in {"urgent_fraud", "urgent_scam", "urgent_card", "urgent_device"}:
         guard = guard.model_copy(update={
@@ -649,7 +683,7 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
     previous = None if denied else dialogue.resolve(query, history, parent)
     diagnostic_turns = session["diagnostic_turns"]
     checkpoint()
-    revision = "urgent" if guard.incident else "policy" if denied else state.semantic_cache.revision()
+    revision = "urgent" if guard.incident else "policy" if denied else cache_revision(state.semantic_cache)
     scope = json.dumps([POLICY_VERSION, revision, language, page_key, category or "",
                         state.workflow.nodes.provider, state.workflow.nodes._primary_name], separators=(",", ":"))
     product_context = label if page_key != "home" and not dialogue.switched(query, label) else None
@@ -665,7 +699,7 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
         settings.ANSWER_CACHE_ENABLED and
         diagnostic_turns == 0 and not pending and not history and not guard.blocked and not guard.pii_redacted
         and not reply_to and not use_context and (has_banking_topic(query) or re.search(r"\bfastag\b", query, re.I))
-        and not reserved.support_choice and not financial and not account_specific and not revision.startswith("pending-")
+        and not reserved.support_choice and not guard.incident and not notes and not financial and not account_specific and not revision.startswith("pending-")
     )
     cache_url = None if page_key == "home" else url
     event("cache.eligibility", "eligible" if cacheable else "skipped")
@@ -673,13 +707,18 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
                             outcome="blocked" if denied else "allowed")
     cache_started = time.perf_counter()
     cached = None
+    citations = []
     if cacheable:
         try:
-            cached = state.semantic_cache.lookup(query, cache_url, scope=scope, revision=revision)
-        except (ValueError, sqlite3.Error):
+            candidate = state.semantic_cache.lookup(query, cache_url, scope=scope, revision=revision)
+            if candidate:
+                items = [CitationItem.model_validate(item) for item in candidate.citations]
+                official = official_citations(items)
+                if official == items and reusable_answer(candidate.answer, official):
+                    cached, citations = candidate, official
+        except (ValueError, *DATABASE_ERRORS):
             event("cache.lookup", "failed")
             logger.warning("Chat cache lookup failed")
-    citations = official_citations([CitationItem.model_validate(item) for item in cached.citations]) if cached else []
     cache_hit = False
     response_trace = [policy_step, TraceStep(
         stage="cache", elapsedMs=round((time.perf_counter() - cache_started) * 1000, 1),
@@ -724,23 +763,26 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
             session_id=session["id"], user_query=query, current_url=url if product_context else None, category=category,
             language=language, prior_query=previous if use_context else None,
             product_context=product_context, page_key=page_key,
-            support_choice=reserved.support_choice,
+            support_choice=reserved.support_choice, search_query=resume_search,
             cached_answer=cached.answer if citations else None, cached_citations=citations,
             diagnostic_turn_count=diagnostic_turns, diagnostic_notes=notes, chat_history=history,
             trace=response_trace,
         )
         final = state.workflow.invoke(workflow_input)
         used_cached = citations and final.trace[-1].stage == "use_cached_answer"
-        current_revision = state.semantic_cache.revision() if used_cached else revision
-        if current_revision != revision:
-            # The classifier may have been in flight when ingestion committed.
-            # Retry without the old answer. Never publish this turn into a newer scope.
-            cacheable = False
-            revision = current_revision
-            final = state.workflow.invoke(workflow_input.model_copy(update={
-                "cached_answer": None, "cached_citations": [],
-            }))
-            event("cache.lookup", "revision_changed")
+        if used_cached:
+            try:
+                valid = state.semantic_cache.confirm_hit(cached.cache_id, revision)
+            except DATABASE_ERRORS:
+                valid = False
+            if not valid:
+                # Only the side-effect-free cache path can reach this retry.
+                cacheable = False
+                revision = cache_revision(state.semantic_cache)
+                final = state.workflow.invoke(workflow_input.model_copy(update={
+                    "cached_answer": None, "cached_citations": [],
+                }))
+                event("cache.lookup", "expired_or_invalidated")
         if final.language != language:
             # An explicit request overrides the toggle for this response only.
             language = final.language
@@ -752,14 +794,14 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
         failure_reason = final.fallback_reason
         if cacheable and not cache_hit and final.intent == "faq_inquiry" and final.citations and not any((
             final.guardrail_blocked, final.needs_clarification, final.generation_failed, final.used_web_fallback,
-            FINANCIAL_QUERY.search(final.answer), sanitize_pii(final.answer)[1],
+            final.fallback_reason, final.offer_support_choice, not reusable_answer(final.answer, final.citations),
         )):
             try:
                 state.semantic_cache.store(
                     query, final.answer, [item.model_dump() for item in final.citations],
                     cache_url, scope=scope, revision=revision,
                 )
-            except (ValueError, sqlite3.Error):
+            except (ValueError, *DATABASE_ERRORS):
                 event("cache.store", "failed")
                 logger.warning("Chat cache write failed")
 
@@ -787,7 +829,9 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
         ])
     if failure_reason in {"account_specific", "sensitive_input"}:
         actions.append({"id": "official-support", "label": "AU Bank support", "type": "open_url", "url": SUPPORT_URL})
-    if final.intent == "conversation":
+    if chat.escalated_cluster is not None:
+        kind = "ticket_created"
+    elif final.intent == "conversation":
         kind = "conversation"
     elif final.needs_clarification:
         kind = "clarification"
@@ -821,6 +865,9 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
             {"role": "user", "content": approved_question},
             {"role": "assistant", "content": final.answer},
         ])
+        if (final.offer_support_choice and final.intent == "troubleshooting" and final.search_query
+                and not dialogue.private_request(final.search_query) and not sanitize_pii(final.search_query)[1]):
+            history[-1]["support_search"] = final.search_query
         outstanding = []
         if not denied and not final.guardrail_blocked and not cluster:
             if final.memory_action == "pause":

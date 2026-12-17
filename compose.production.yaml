@@ -1,0 +1,179 @@
+name: au-sahayak-${AU_ENV:?required}
+services:
+  caddy:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      API_DOMAIN: "${API_DOMAIN:?required}"
+      FRONTEND_DOMAIN: "${FRONTEND_DOMAIN:?required}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      edge:
+        ipv4_address: 192.168.245.2
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    security_opt:
+      - seccomp=./backend/chromium-seccomp.json
+    shm_size: 256mb
+    stop_grace_period: 45s
+    networks: [edge, storage]
+    volumes:
+      - api_data:/app/data
+    environment:
+      AU_CONTAINER: "1"
+      AU_ENV: "${AU_ENV:?required}"
+      OPERATIONAL_DB: "${OPERATIONAL_DB:?required}"
+      POSTGRES_APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?required}"
+      FORWARDED_ALLOW_IPS: "192.168.245.2"
+      FRONTEND_DOMAIN: "${FRONTEND_DOMAIN:?required}"
+      API_DOMAIN: "${API_DOMAIN:?required}"
+      CHAT_ALLOWED_ORIGINS: "${CHAT_ALLOWED_ORIGINS:?required}"
+      ADMIN_SECRET_KEY: "${ADMIN_SECRET_KEY:?required}"
+      AU_QUERY_DEBUG: "${AU_QUERY_DEBUG:?required}"
+      AU_WEB_INTERACTIVE: "${AU_WEB_INTERACTIVE:?required}"
+      DEEPSEEK_DAILY_CENTS: "${DEEPSEEK_DAILY_CENTS:?required}"
+      DEEPSEEK_RPM: "${DEEPSEEK_RPM:?required}"
+      DEEPSEEK_DAILY_REQUESTS: "${DEEPSEEK_DAILY_REQUESTS:?required}"
+      GROQ_RPM: "${GROQ_RPM:?required}"
+      GROQ_DAILY_REQUESTS: "${GROQ_DAILY_REQUESTS:?required}"
+      GROQ_TPM: "${GROQ_TPM:?required}"
+      GROQ_DAILY_TOKENS: "${GROQ_DAILY_TOKENS:?required}"
+      LIVE_CHAT_PROVIDER: "${LIVE_CHAT_PROVIDER:?required}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:?required}"
+      GROQ_FAILOVER_ENABLED: "${GROQ_FAILOVER_ENABLED:?required}"
+      GROQ_API_KEY: "${GROQ_API_KEY:?required}"
+      LLM_MODEL_NAME: "${LLM_MODEL_NAME:?required}"
+      LLM_FALLBACK_MODEL_NAME: "${LLM_FALLBACK_MODEL_NAME:-}"
+      ANSWER_CACHE_ENABLED: "${ANSWER_CACHE_ENABLED:?required}"
+      QDRANT_URL: "${QDRANT_URL:?required}"
+      QDRANT_API_KEY: "${QDRANT_API_KEY:?required}"
+      QDRANT_COLLECTION: "${QDRANT_COLLECTION:?required}"
+      DENSE_MODEL_NAME: "${DENSE_MODEL_NAME:?required}"
+      SPARSE_MODEL_NAME: "${SPARSE_MODEL_NAME:?required}"
+      ENABLE_RERANKER: "${ENABLE_RERANKER:?required}"
+      RERANKER_MODEL_NAME: "${RERANKER_MODEL_NAME:?required}"
+      FASTEMBED_CACHE_PATH: "${FASTEMBED_CACHE_PATH:?required}"
+      HF_HOME: "${HF_HOME:?required}"
+      RAW_JSON_PATH: "${RAW_JSON_PATH:?required}"
+      FALLBACK_JSON_PATH: "${FALLBACK_JSON_PATH:?required}"
+      PARENT_DB_PATH: "${PARENT_DB_PATH:?required}"
+      STATE_DB_PATH: "${STATE_DB_PATH:?required}"
+      CACHE_DB_PATH: "${CACHE_DB_PATH:?required}"
+      SQLITE_DIR: "${SQLITE_DIR:?required}"
+      SUPPORT_DB_PATH: "${SUPPORT_DB_PATH:?required}"
+      SESSION_DB_PATH: "${SESSION_DB_PATH:?required}"
+      TELEMETRY_DB_PATH: "${TELEMETRY_DB_PATH:?required}"
+      POSTGRES_HOST: "${POSTGRES_HOST:?required}"
+      POSTGRES_PORT: "${POSTGRES_PORT:?required}"
+      POSTGRES_DB: "${POSTGRES_DB:?required}"
+      AU_TRACE_MODE: "${AU_TRACE_MODE:?required}"
+      AU_TRACE_EXPORT: "${AU_TRACE_EXPORT:?required}"
+      LOGFIRE_TOKEN: "${LOGFIRE_TOKEN:-}"
+    depends_on:
+      prepare-storage:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_healthy
+    # Process liveness is independent of the private /health readiness probe.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import http.client as h; c=h.HTTPConnection('127.0.0.1',8000,timeout=4); c.request('GET','/health/live'); assert c.getresponse().status == 200"]
+      interval: 15s
+      timeout: 6s
+      start_period: 150s
+      retries: 4
+
+  qdrant:
+    image: qdrant/qdrant@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649
+    restart: unless-stopped
+    networks: [storage]
+    environment:
+      QDRANT__SERVICE__API_KEY: "${QDRANT_API_KEY:?required}"
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      - vectors:/qdrant/storage
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/6333
+          printf 'GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
+          read -r protocol status rest <&3
+          test "$$status" = 200
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+  prepare-storage:
+    image: postgres:17-alpine@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
+    networks: [storage]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: "${POSTGRES_USER:?required}"
+      PGDATABASE: "${POSTGRES_DB:?required}"
+      PGPASSWORD: "${POSTGRES_PASSWORD:?required}"
+      POSTGRES_APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?required}"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        test "$$PGUSER" != au_runtime
+        test "$$POSTGRES_APP_PASSWORD" != "$$PGPASSWORD"
+        test "$${#POSTGRES_APP_PASSWORD}" -ge 32
+        psql -X -v ON_ERROR_STOP=1 <<'SQL'
+        \getenv password POSTGRES_APP_PASSWORD
+        BEGIN;
+        SELECT 'CREATE ROLE au_runtime LOGIN' WHERE NOT EXISTS
+          (SELECT FROM pg_roles WHERE rolname='au_runtime') \gexec
+        ALTER ROLE au_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'password';
+        CREATE SCHEMA IF NOT EXISTS operations AUTHORIZATION au_runtime;
+        COMMIT;
+        SQL
+
+  postgres:
+    image: postgres:17-alpine@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
+    restart: unless-stopped
+    networks: [storage]
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:?required}"
+      POSTGRES_DB: "${POSTGRES_DB:?required}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?required}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 192.168.245.0/28
+          ip_range: 192.168.245.8/29
+  storage:
+    internal: true
+
+volumes:
+  api_data:
+  vectors:
+  postgres_data:
+  caddy_data:
+  caddy_config:

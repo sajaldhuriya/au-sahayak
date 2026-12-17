@@ -1,5 +1,6 @@
 """Check a draft against the retrieved passages, never against model memory."""
 import json
+from datetime import date, datetime
 import re
 import unicodedata
 from decimal import Decimal
@@ -24,10 +25,21 @@ class Review(BaseModel):
     claims: list[Claim]
 
 
+class Resolution(BaseModel):
+    """Verbatim evidence for a reviewer's choice between competing terms."""
+    model_config = ConfigDict(extra="forbid")
+    basis: Literal["scope", "effective_date", "authority"]
+    chosen: StrictInt
+    alternative: StrictInt
+    chosen_quote: str
+    alternative_quote: str
+
+
 class SingleRequestAudit(BaseModel):
     model_config = ConfigDict(extra="forbid")
     verdict: Literal["supported", "unsupported", "conflict", "incomplete", "missing_evidence"]
     supported_ids: list[StrictInt]
+    resolutions: list[Resolution]
 
     def result(self, claim_count, turn_count=1):
         if self.verdict != "supported":
@@ -68,10 +80,17 @@ only. It is never a separate request. A rewrite is not an additional request eit
 Return supported only when the claims fully answer all active parts. If a necessary fact
 is absent from all passages use missing_evidence. Use conflict for irreconcilable sources,
 incomplete for omitted facts available here, unsupported for incorrect claims or quotes.
-Do not rewrite the answer or copy quotes in your response."""
+Populate resolutions only for competing terms with proven precedence. For each include
+chosen and alternative passage numbers and short continuous exact excerpts proving
+the distinction. The chosen passage must support a cited claim. For effective_date include
+the explicit effective start date in both excerpts. Include the complete winning claim quote
+in chosen_quote. For scope show the differing conditions, for
+authority show governing versus summary language. If prior_conflict is true explicitly
+resolve the earlier disagreement. Return conflict if unresolved. Otherwise use an empty
+list where there is no competition. Do not rewrite the answer."""
 
 
-def review_messages(state, draft, sources):
+def review_messages(state, draft, sources, *, as_of, prior_conflict):
     from app.graph.prompts import AUDIT
     pending = getattr(state, "pending_requests", [])
     requests = [{"request_id": i, "text": text}
@@ -85,15 +104,71 @@ products, passages or earlier context as requests."""
     return [
         ("system", instructions),
         ("human", json.dumps({
-            "active_requests": requests,
-            "prior_context": state.prior_query,
-            "standalone_question": state.search_query or state.sanitized_query,
+            "active_requests": requests, "as_of_ist": as_of, "prior_conflict": prior_conflict,
+            **({"prior_context": state.prior_query} if state.prior_query and state.prior_query not in pending else {}),
+            **({"standalone_question": state.search_query} if state.search_query
+               and state.search_query != state.sanitized_query else {}),
             "claims": [{"id": i, **claim.model_dump()} for i, claim in enumerate(draft.claims, 1)],
             "cited": draft.source_numbers,
             "passages": [{"number": i, "title": item.title, "text": text}
                          for i, (item, text) in enumerate(sources, 1)],
-        }, ensure_ascii=False)),
+        }, ensure_ascii=False, separators=(",", ":"))),
     ]
+
+
+_CALENDAR = re.compile(
+    r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}|"
+    r"\d{1,2}(?:st|nd|rd|th)?[\s-]+[A-Za-z]{3,9}[\s,-]+\d{4})\b", re.I
+)
+
+
+def _calendar_dates(text):
+    for token in _CALENDAR.findall(text):
+        token = re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", token, flags=re.I)
+        token = re.sub(r"[-/.,\s]+", " ", token)
+        for fmt in ("%Y %m %d", "%d %m %Y", "%d %b %Y", "%d %B %Y"):
+            try:
+                yield datetime.strptime(token, fmt).date()
+                break
+            except ValueError:
+                continue
+        else:
+            yield None
+
+
+def valid_resolutions(audit, draft, sources, *, prior_conflict, as_of, question):
+    """Semantic scope and authority are reviewed by the model. Verify provenance locally."""
+    if prior_conflict and not audit.resolutions:
+        return False
+    for choice in audit.resolutions:
+        if choice.chosen not in draft.source_numbers or not 1 <= choice.alternative <= len(sources):
+            return False
+        first, other = compact(choice.chosen_quote), compact(choice.alternative_quote)
+        if not first or not other or first == other:
+            return False
+        for number, excerpt in ((choice.chosen, first), (choice.alternative, other)):
+            boundary = r"(?<!\w)" + re.escape(excerpt) + r"(?!\w)"
+            if excerpt[-1].isdigit():
+                boundary += r"(?![.,/-]\d|%)"
+            if not re.search(boundary, compact(sources[number - 1][1])):
+                return False
+        if not any(c.source_number == choice.chosen and compact(c.quote) in first for c in draft.claims):
+            return False
+        if choice.basis == "effective_date":
+            effective = r"\b(?:effective|applicable from|valid from|with effect from|w\.?e\.?f)\b"
+            if not all(re.search(effective, part, re.I) for part in (first, other)):
+                return False
+            asked = set(_calendar_dates(question))
+            if len(asked) > 1 or None in asked:
+                return False
+            target = next(iter(asked), date.fromisoformat(as_of))
+            dates = [set(_calendar_dates(part)) for part in (first, other)]
+            if any(len(values) != 1 or None in values for values in dates):
+                return False
+            start, rival = (next(iter(values)) for values in dates)
+            if start > target or start <= rival <= target:
+                return False
+    return True
 
 
 def compact(text: str) -> str:
@@ -116,9 +191,9 @@ UNITS = {"₹": "inr", "rs": "inr", "rs.": "inr", "rupees": "inr", "rupee": "inr
          "per cent": "%", "percent": "%", "प्रतिशत": "%"}
 PERIODS = (
     re.compile(r"\b(?:monthly|(?:per|each|every|a) month|mahine|maasik)\b|मासिक|प्रति माह|हर महीने", re.I),
-    re.compile(r"\b(?:annually|annual|yearly|(?:per|each|every|a) year|per annum|saalana)\b|वार्षिक|सालाना", re.I),
-    re.compile(r"\b(?:quarterly|per quarter)\b|तिमाही", re.I),
-    re.compile(r"\b(?:daily|per day)\b|प्रतिदिन", re.I),
+    re.compile(r"\b(?:annually|annual|yearly|(?:per|each|every|a) year|per annum|p\.\s*a|saalana)\b|वार्षिक|सालाना", re.I),
+    re.compile(r"\b(?:quarterly|(?:per|each|every) quarter)\b|तिमाही", re.I),
+    re.compile(r"\b(?:daily|(?:per|each|every) day)\b|प्रतिदिन", re.I),
 )
 
 
@@ -183,10 +258,19 @@ def _structured(text):
 def amounts(text):
     text = _normalize(text).casefold()
     text = re.sub(r"(?<=\d) (?=\d{3}(?!\d))", "", text)
+    previous = None
     for match in AMOUNT.finditer(text):
         value = Decimal(match["value"].replace(",", ""))
         scale = (match["scale"] or "").removesuffix("s")
         units = {UNITS.get(u, u) for u in (match["unit"], match["currency"]) if u}
+        # A slash-separated pair can share an explicit currency prefix.
+        # Never carry a currency between rows, across prose or into a rate.
+        if (previous and previous["currency"] and not previous["unit"] and not previous["scale"]
+                and not units and not scale and re.fullmatch(r"[ \t]*/[ \t]*", text[previous.end():match.start()])
+                and not re.match(r"\s*(?:/|%|days?\b|months?\b|years?\b)", text[match.end():])):
+            currency = previous["currency"]
+            units = {UNITS.get(currency, currency)}
+        previous = match
         yield value * MULTIPLIER.get(scale, 1), units
 
 
@@ -211,7 +295,7 @@ def derived_amounts(text, evidence, question):
 
 
 def numeric_failure(text: str, evidence: str, question: str = "", *,
-                    claim_index: int = 0, source_number: int = 0) -> str | None:
+                    claim_index: int = 0, source_number: int = 0, heading_ids=frozenset()) -> str | None:
     def mismatch(category, reason):
         # Only categories and ordinals. Never log the rejected value, quote or question.
         event("grounding.numeric", "rejected", kind=category, reason=reason,
@@ -220,15 +304,28 @@ def numeric_failure(text: str, evidence: str, question: str = "", *,
 
     required, body = _structured(text)
     present, passage = _structured(evidence)
-    for category, value in sorted(required - present):
+    for category, value in sorted(required - present - heading_ids):
         # A quote can be just an address line without the preceding field label.
         if category == "postal" and re.search(r"(?<![\w₹$£€])" + value + r"(?!\w|%)", passage):
             continue
         return mismatch(category, "token_absent")
     available = list(amounts(passage))
-    if "=" in body:
+    # Comparison signs are not arithmetic. Keep each bound attached to its
+    # own amount so a reversed or exclusive threshold cannot pass on value alone.
+    def bounds(value):
+        value = value.replace("≤", "<=").replace("≥", ">=")
+        for operator in re.finditer(r"<=|>=|<|>", value):
+            number = AMOUNT.match(value[operator.end():].lstrip())
+            if number:
+                yield operator[0], *next(amounts(number[0]))
+
+    source_bounds = list(bounds(passage))
+    if any(bound not in source_bounds for bound in bounds(body)):
+        return mismatch("amount", "threshold_conflict")
+    equations = re.findall(r"(?<![<>])=", body)
+    if equations:
         derived = list(derived_amounts(body, passage, question))
-        if body.count("=") != 1 or not derived:
+        if len(equations) != 1 or not derived:
             return mismatch("amount", "invalid_calculation")
         available.extend(derived)
     for number, units in amounts(body):
@@ -257,6 +354,7 @@ def check_review(review: Review, answer: str, selected: dict[int, str], question
 
 
 def _periods(text):
+    text = compact(text)
     return {i for i, pattern in enumerate(PERIODS) if pattern.search(text)}
 
 
@@ -279,6 +377,25 @@ def _headed_row(source, quote, boundary, required):
     return None
 
 
+def _identifier_context(source, quote, boundary, text):
+    """Use a single immediate heading for product identity, never amounts or dates."""
+    needed = _structured(text)[0] - _structured(quote)[0]
+    if not needed or any(kind != "identifier" for kind, _ in needed):
+        return None, frozenset()
+    if len(re.findall(boundary, compact(source))) != 1:
+        return None, frozenset()
+    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    for heading, row in zip(lines, lines[1:]):
+        if not re.match(r"^#{1,6}\s+", heading) or row.startswith("#") or not re.search(boundary, row):
+            continue
+        ids = {key for key in _structured(heading)[0] if key[0] == "identifier"}
+        row_ids = {key for key in _structured(row)[0] if key[0] == "identifier"}
+        context = heading + "\n" + row
+        if ids == needed and not row_ids and len(context) <= 1200:
+            return context, ids
+    return None, frozenset()
+
+
 def check_claims(claims, selected, question="", *, feedback=None, resolved=None):
     if not claims or {c.source_number for c in claims} != set(selected):
         return "citation_mismatch"
@@ -295,8 +412,23 @@ def check_claims(claims, selected, question="", *, feedback=None, resolved=None)
         boundary = prefix + re.escape(quote) + suffix
         if not re.search(boundary, passage):
             return "partial_word"
-        if failure := numeric_failure(claim.text, quote, question, claim_index=index,
-                                      source_number=claim.source_number):
+        # Only the matching identifier may be inherited. Keep every other
+        # numeric check scoped to the original quote, even after expansion.
+        heading_ids = frozenset()
+        if _REFERENCE.search(claim.text):
+            context, heading_ids = _identifier_context(selected[claim.source_number], quote, boundary, claim.text)
+            if context:
+                claim = claim.model_copy(update={"quote": context})
+        numeric_quote = quote
+        if "/" in quote:
+            # Compact matching ignores whitespace. Restore row boundaries
+            # before interpreting slash-separated monetary values.
+            pattern = r"\s+".join(re.escape(word) for word in quote.split())
+            match = re.search(pattern, selected[claim.source_number])
+            if match:
+                numeric_quote = match[0]
+        if failure := numeric_failure(claim.text, numeric_quote, question, claim_index=index,
+                                      source_number=claim.source_number, heading_ids=heading_ids):
             event("grounding.claim", failure, number=claim.source_number, rank=index)
             return failure
         required, quoted = _periods(claim.text), _periods(quote)

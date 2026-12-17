@@ -5,7 +5,7 @@ export type Citation = {id: string; title: string; sourceUrl: string; locator: s
   excerpt?: string; pageMatch?: boolean; documents?: {url: string; label?: string; title?: string}[]};
 export type TraceStep = {stage: string; elapsedMs: number; outcome: string; count?: number | null; searchQuery?: string | null};
 export type Answer = {
-  kind: 'conversation' | 'cited_answer' | 'clarification' | 'safe_fallback';
+  kind: 'conversation' | 'cited_answer' | 'clarification' | 'safe_fallback' | 'ticket_created';
   text: string;
   whyThisAnswer: {pageKey: string; pageLabel: string; intent: string; previousTurnId?: string};
   citations?: Citation[];

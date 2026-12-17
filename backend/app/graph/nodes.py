@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
 from app.observability import TurnCancelled, checkpoint
@@ -26,11 +27,11 @@ from app.guardrails import (
     validate_output_answer,
     validate_user_input,
 )
-from app.guardrails.context_sanitizer import readable_excerpt
+from app.guardrails.context_sanitizer import complete_excerpt, readable_excerpt
 from app.retrieval.parent_expander import AUBankRetriever
 from app.guardrails.input_guard import sanitize_pii
 from app.guardrails import safety
-from app.guardrails.grounding import ClaimAudit, SingleRequestAudit, check_claims, review_messages
+from app.guardrails.grounding import ClaimAudit, SingleRequestAudit, check_claims, review_messages, valid_resolutions
 from app.graph.urgent import urgent_response
 from app.retrieval.web_search_tool import AUBankWebFallback, is_au_bank_url
 from app.support.clustering import TicketClusterManager
@@ -105,6 +106,14 @@ def classify_intent(query: str, diagnostic_turn_count: int) -> IntentType:
     return "faq_inquiry"
 
 
+class LiveDraft(EvidenceDecision):
+    unresolved_conflict: bool
+
+
+def india_today():
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+
+
 @dataclass
 class VerificationBudget:
     """Per-request limits shared by the original, expanded, cached and live drafts."""
@@ -113,6 +122,8 @@ class VerificationBudget:
     rechecked: bool = False
     stopped: bool = False
     reviewed: set[tuple] = field(default_factory=set)
+    as_of: str = field(default_factory=india_today)
+    disputed: list[tuple[CitationItem, str]] = field(default_factory=list)
 
     def rejected(self, reason):
         if reason in self.failures:
@@ -169,7 +180,7 @@ class GraphNodes:
             "generate": client,
             "safety": client.with_structured_output(safety.SafetyDecision, **options),
             "classify_rewrite": client.with_structured_output(PlannedIntent, **options),
-            "grounded": client.with_structured_output(EvidenceDecision, **options),
+            "grounded": client.with_structured_output(LiveDraft, **options),
             "verify_claims": client.with_structured_output(SingleRequestAudit, **options),
             "verify_requests": client.with_structured_output(ClaimAudit, **options),
         }
@@ -180,6 +191,9 @@ class GraphNodes:
                     "verify_requests": "verifying"}.get(role))
         def invoke(role, runnable, messages, *, model_name):
             response = model_call(role, runnable, messages, model_name=model_name)
+            if response is None or (role == "generate" and (
+                    not isinstance(getattr(response, "content", None), str) or not response.content.strip())):
+                raise ModelUnavailable("empty provider response")
             self._last_provider.set(getattr(runnable, "provider", "groq"))
             return response
 
@@ -230,7 +244,7 @@ class GraphNodes:
                 reasoning_effort="low" if model_name.startswith("openai/gpt-oss-") else None,
             )
         except Exception as exc:
-            logger.warning("ChatGroq initialization failed (%s); using fallback synthesizer.", exc)
+            logger.warning("ChatGroq initialization failed (%s); using fallback synthesizer.", type(exc).__name__)
             return None
 
     def _generate(self, system_prompt: str, user_prompt: str) -> Optional[str]:
@@ -286,7 +300,7 @@ class GraphNodes:
         if not state.pending_requests and not state.support_choice and (dialogue.REFUSE.search(query) or dialogue.resolved(query)):
             return self.local_route(state)
         if state.support_choice == "continue":
-            return {"intent": "troubleshooting", "search_query": state.diagnostic_notes[0],
+            return {"intent": "troubleshooting", "search_query": state.search_query,
                     "classifier": "local_rules"}
         def unavailable():
             if not state.pending_requests:
@@ -302,7 +316,7 @@ class GraphNodes:
 
         if self._intent_router is None and not self._backup:
             return unavailable()
-        model_input = json.dumps({
+        context = {
             "unanswered_user_requests": state.pending_requests,
             "recent_conversation": self.recent_conversation(state),
             "recent_source_labels": list(state.discovery_hints.values())[:3],
@@ -311,7 +325,8 @@ class GraphNodes:
             "product_page": state.product_context,
             "language": state.language,
             "message": query[:2000],
-        }, ensure_ascii=False)
+        }
+        model_input = json.dumps({k: v for k, v in context.items() if v}, ensure_ascii=False, separators=(",", ":"))
         try:
             decision = IntentDecision.model_validate(self._call("classify_rewrite", self._intent_router, [
                 ("system", rag_prompts.ROUTER),
@@ -367,7 +382,8 @@ class GraphNodes:
                     parts.append(part)
             return {**route, "intent": "faq_inquiry", "search_query": search_query, "subqueries": parts}
         if decision.intent in {"troubleshooting", "explicit_escalation"}:
-            if decision.intent == "explicit_escalation" and not dialogue.explicit(query):
+            # The classifier can propose support. Only a confirmed button action creates a ticket.
+            if decision.intent == "explicit_escalation" and not dialogue.allows_escalation_offer(query):
                 return self.local_route(state)
             return {**route, "intent": decision.intent, "search_query": self.safe_search_query(decision.search_query)}
         if decision.intent == "clarification":
@@ -426,6 +442,8 @@ class GraphNodes:
             return "direct"
         if state.intent == "faq_inquiry" and state.cached_answer and state.cached_citations:
             return "cache"
+        if state.intent == "explicit_escalation":
+            return "offer_support"
         return "conversation" if state.intent == "conversation" else "retrieve"
 
     @staticmethod
@@ -441,7 +459,14 @@ class GraphNodes:
         kind = state.conversation_kind or conversation_kind(state.sanitized_query) or "acknowledgement"
         fallback = responses[kind]
         generated = None
-        if self.llm is not None or self._backup:
+        # Only reuse localized UI copy for a standalone courtesy. Preserve
+        # generative replies for personal, mixed, or context-dependent turns.
+        simple = (kind in {"greeting", "thanks", "goodbye", "acknowledgement"}
+                  and state.conversation_kind == conversation_kind(state.sanitized_query)
+                  and not state.pending_requests and not state.diagnostic_notes)
+        if simple:
+            event("conversation.reply", "local_prompt", kind=kind)
+        elif self.llm is not None or self._backup:
             generated = self._generate(
                 rag_prompts.CONVERSATION,
                 f"Language: {state.language}\nIntent: {kind}\nMessage: {state.sanitized_query[:350]}",
@@ -464,6 +489,9 @@ class GraphNodes:
 
     def english_search(self, state, candidate):
         # Reply preferences are independent of the language of the search index.
+        if state.support_choice == "continue" and state.search_query and self.english_terms(candidate):
+            event("english_search", "continued")
+            return candidate
         routed = state.classifier in ("groq", "deepseek")
         if self.english_terms(candidate) and (
                 (routed and state.search_query) or
@@ -476,7 +504,7 @@ class GraphNodes:
                             "unanswered_user_requests": state.pending_requests,
                             "recent_conversation": self.recent_conversation(state),
                             "prior": sanitize_pii(state.prior_query or "")[0][:350],
-                            "page": state.product_context}, ensure_ascii=False))
+                            "page": state.product_context}, ensure_ascii=False, separators=(",", ":")))
             result = self.safe_search_query(translated)
             if self.english_terms(result):
                 event("english_search", "translated")
@@ -504,7 +532,9 @@ class GraphNodes:
     def retrieve_and_sanitize_node(self, state: AgentState) -> dict:
         search_query = state.search_query or state.sanitized_query
         if not state.search_query:
-            if state.intent != "faq_inquiry" and state.diagnostic_notes:
+            if state.support_choice == "continue" and state.diagnostic_notes:
+                search_query = state.diagnostic_notes[0]
+            elif state.intent != "faq_inquiry" and state.diagnostic_notes:
                 search_query = f"{state.diagnostic_notes[0]} | {state.sanitized_query}"
             elif state.prior_query:
                 search_query = f"{state.prior_query} | {state.sanitized_query}"
@@ -634,15 +664,26 @@ class GraphNodes:
             return None
         # Keep the original source order and scope, omitting exact duplicates
         # before assigning the shared writer/reviewer source numbers.
+        as_of = recovery.as_of if recovery else india_today()
+        disputed = recovery.disputed if recovery else []
         unique = {}
-        for item, text in sources:
+        for item, text in [*disputed, *sources]:
             unique.setdefault((item.url, item.title, text), (item, text))
         sources = list(unique.values())
         evidence(sources)
+
+        def conflict():
+            if recovery is not None:
+                recovery.disputed = sources
+            if gaps is not None:
+                gaps.append("conflict")
+            event("evidence.conflict", "withheld", count=len(sources))
+
         try:
-            draft = EvidenceDecision.model_validate(self._call("grounded", self._evidence_writer, [
-                ("system", rag_prompts.WRITER + ("\n" + rag_prompts.REPAIR if repair_reason else "")),
+            draft = LiveDraft.model_validate(self._call("grounded", self._evidence_writer, [
+                ("system", rag_prompts.WRITER + rag_prompts.LIVE_CONFLICT + ("\n" + rag_prompts.REPAIR if repair_reason else "")),
                 ("human", json.dumps({
+                    "as_of_ist": as_of, "prior_conflict": bool(disputed),
                     "language": state.language, "question": state.sanitized_query,
                     **({"standalone_question": state.search_query} if state.search_query
                        and state.search_query != state.sanitized_query else {}),
@@ -654,7 +695,7 @@ class GraphNodes:
                     )} if repair_reason else {}),
                     "sources": [{"number": i, "title": item.title, "text": content}
                                 for i, (item, content) in enumerate(sources, 1)],
-                }, ensure_ascii=False)),
+                }, ensure_ascii=False, separators=(",", ":"))),
             ]))
         except ModelUnavailable as exc:
             logger.warning("LLM evidence check unavailable (%s).", type(exc).__name__)
@@ -663,6 +704,8 @@ class GraphNodes:
             event("writer", "invalid_output")
             return None
         writer_provider = self._last_provider.get()
+        if draft.unresolved_conflict:
+            return conflict()
         if not draft.claims:
             event("writer", "insufficient_evidence")
             if gaps is not None:
@@ -687,6 +730,13 @@ class GraphNodes:
             event("grounding", verdict, reason="claim", rank=feedback.get("claim_number"),
                   number=feedback.get("source_number"))
             return recover(verdict, feedback)
+        # Reject non-displayable text before spending a review call. Reuse the
+        # single repair budget and never expose a redacted or unreviewed draft.
+        composed = "\n".join(c.text.strip() for c in resolved)
+        urls = [item.url for item, _ in selected]
+        if not composed or validate_output_answer(composed, [], [], citation_urls=urls) != composed:
+            event("validation", "modified", scope="draft")
+            return recover("output_modified")
         # The reviewer and the displayed citations must see identical evidence.
         draft = draft.model_copy(update={"claims": resolved})
         role, reviewer, schema = (
@@ -704,12 +754,16 @@ class GraphNodes:
                     gaps.append("unresolved_coverage")
                 return None
             recovery.reviewed.add(key)
-        messages = review_messages(state, draft, sources)
+        messages = review_messages(state, draft, sources, as_of=as_of, prior_conflict=bool(disputed))
         turns = len(state.pending_requests) + 1
         try:
             for attempt in range(2):
                 audit = schema.model_validate(self._call(role, reviewer, messages))
                 verdict = audit.result(len(draft.claims), turns)
+                if verdict == "accepted" and not valid_resolutions(
+                        audit, draft, sources, prior_conflict=bool(disputed), as_of=as_of,
+                        question=" ".join([*state.pending_requests, state.sanitized_query])):
+                    verdict = "conflict"
                 omitted = sorted(set(range(1, len(draft.claims) + 1)) - set(audit.supported_ids))
                 event("grounding.audit", verdict, count=len(draft.claims), retry_count=attempt,
                       rejected_ids=",".join(map(str, omitted)) or "none")
@@ -737,7 +791,9 @@ class GraphNodes:
             event("grounding", "invalid_output")
             return None
         event("grounding", verdict, count=len(draft.claims), selected=len(set(audit.supported_ids)))
-        if verdict in {"missing_evidence", "conflict"}:
+        if verdict == "conflict":
+            return conflict()
+        if verdict == "missing_evidence":
             if gaps is not None:
                 gaps.append(verdict)
             return None
@@ -755,7 +811,6 @@ class GraphNodes:
             return None
 
         # There is no free-form answer outside the independently approved claims.
-        composed = "\n".join(c.text.strip() for c in draft.claims)
         # Display the verified passages instead of a possibly unrelated
         # preview of the first child chunk on the same page.
         by_url = {}
@@ -773,6 +828,9 @@ class GraphNodes:
         if not answer or answer != composed:
             event("validation", "modified")
             return None
+        for choice in audit.resolutions:
+            event("evidence.conflict", "resolved", reason=choice.basis, number=choice.chosen,
+                  rank=choice.alternative)
         event("validation", "accepted", citations=len(citations))
         return {"answer": answer, "answer_source": writer_provider, "citations": citations}
 
@@ -798,13 +856,13 @@ class GraphNodes:
             excerpt = readable_excerpt(parent.matched_child_text)
             # PDF rows are already cleaned and kept together with their scope.
             # The generic excerpt filter drops standalone headings and short values.
-            table = ".pdf" in parent.url.casefold() and re.search(r"(?m)^##+\s", parent.full_text)
+            table = ".pdf" in parent.url.casefold()
             body = parent.full_text.strip() if table else readable_excerpt(parent.full_text)
             if not body and not excerpt:
                 continue
             local.append((CitationItem(
                 title=parent.title, url=parent.url, sub_topic=parent.sub_topic,
-                is_page_match=parent.is_page_match, excerpt=excerpt[:380] or None, documents=parent.documents,
+                is_page_match=parent.is_page_match, excerpt=complete_excerpt(excerpt, 380) or None, documents=parent.documents,
             ), body if excerpt in body else f"{excerpt}\n{body}"))
         return local
 
@@ -828,7 +886,7 @@ class GraphNodes:
                 "question": state.sanitized_query, "searches": [query, *state.subqueries],
                 "unanswered_user_requests": state.pending_requests,
                 "failure": gaps[-1], "titles": [item.title for item, _ in local],
-            }, ensure_ascii=False))
+            }, ensure_ascii=False, separators=(",", ":")))
             alternate = self.safe_search_query(phrase)
             previous = {q.casefold() for q in [query, *state.subqueries]}
             if (alternate and self.english_terms(alternate) and alternate.casefold() not in previous
@@ -914,6 +972,13 @@ class GraphNodes:
         if web:
             self.trace_web_evidence({}, web)
 
+        if recovery.disputed:
+            # A failed follow-up or web challenge cannot erase a prior contradiction.
+            event("evidence.conflict", "unresolved", count=len(recovery.disputed))
+            return {"answer": rag_prompts.CONFLICT_REPLY.get(state.language, rag_prompts.CONFLICT_REPLY["en"]),
+                    "answer_source": "no_evidence", "fallback_reason": "weak_evidence",
+                    "citations": [], "trace": trace, "used_web_fallback": bool(web_hits)}
+
         if outcome == "challenge":
             unavailable = {
                 "en": "AU’s website required browser verification, so I couldn’t check this detail. Please try again later.",
@@ -931,7 +996,7 @@ class GraphNodes:
                         "unanswered_user_requests": state.pending_requests,
                         "page": state.product_context,
                         "source_labels": [item.title[:120] for item, _ in [*local, *web]][:8],
-                        "reason": gaps[-1] if gaps else "verification_failed"}, ensure_ascii=False),
+                        "reason": gaps[-1] if gaps else "verification_failed"}, ensure_ascii=False, separators=(",", ":")),
         ) if self.llm is not None or self._backup else None
         if answer and (not answer.endswith("?") or answer.count("?") != 1
                        or len(answer) > 200 or sanitize_pii(answer)[1]
@@ -959,7 +1024,7 @@ class GraphNodes:
         updated_notes = state.diagnostic_notes if state.support_choice == "continue" else [
             *state.diagnostic_notes, state.sanitized_query,
         ]
-        requested = state.intent == "explicit_escalation" and dialogue.explicit(state.sanitized_query)
+        requested = state.intent == "explicit_escalation" and dialogue.allows_escalation_offer(state.sanitized_query)
         refused = any(dialogue.REFUSE.search(t) for t in updated_notes)
         offer_choice = state.support_choice != "continue" and (
             requested or (not refused and next_turn >= min(5, max(3, self.min_diagnostic_turns + 1)))
@@ -967,7 +1032,8 @@ class GraphNodes:
         context_block = self._format_context_block(state)
 
         raw_question = None
-        if self.llm is not None or self._backup:
+        # The consent UI must not claim any action has already happened.
+        if not offer_choice and (self.llm is not None or self._backup):
             system_prompt = rag_prompts.SUPPORT
             user_prompt = (
                 f"Response Language: {state.language}\n"
@@ -1021,7 +1087,7 @@ class GraphNodes:
         inferred_category = (
             state.retrieved_parents[0].category
             if state.retrieved_parents
-            else (state.category or "digital_banking_support")
+            else (state.category or (state.page_key if state.page_key != "home" else "general"))
         )
 
         payload = EscalationPayload(
@@ -1036,19 +1102,18 @@ class GraphNodes:
         checkpoint("committing")
         cluster, is_new = self.cluster_manager.record_escalation(payload)
 
-        status_line = (
-            f"I’ve opened demo support ticket **{cluster.cluster_id}**."
-            if is_new
-            else f"I’ve added your report to demo support ticket **{cluster.cluster_id}**."
-        )
-
+        # Confirm only after persistence. Do not echo diagnostic notes or
+        # expose a different customer's summary when merging into a cluster.
+        opened, joined = {
+            "en": ("I’ve opened demo support ticket", "I’ve added your report to demo support ticket"),
+            "hi": ("डेमो सहायता टिकट बनाया गया है", "आपकी रिपोर्ट इस डेमो सहायता टिकट में जोड़ दी गई है"),
+            "hinglish": ("Demo support ticket ban gaya hai", "Aapki report is demo support ticket mein jod di gayi hai"),
+        }[state.language]
         return {
             "escalated_cluster": cluster,
             "is_new_cluster": is_new,
             "needs_clarification": False,
-            "answer": (
-                f"{status_line}\n\n"
-                f"**Summary Logged:** {issue_summary}\n"
-                f"**Category:** `{cluster.category}` | **Status:** `{cluster.status.value}`"
-            ),
+            "diagnostic_turn_count": 0,
+            "diagnostic_notes": [],
+            "answer": f"{opened if is_new else joined} **{cluster.cluster_id}**.",
         }
