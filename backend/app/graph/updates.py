@@ -25,7 +25,22 @@ class GuardUpdate(NodeUpdate):
     answer: str = ""
 
 
-class IntentUpdate(NodeUpdate):
+class GapUpdate(NodeUpdate):
+    gap_attempts: int = 0
+    candidate_topics: list[dict] = Field(default_factory=list)
+    offered_topic_ids: list[str] = Field(default_factory=list)
+    rejected_topic_ids: list[str] = Field(default_factory=list)
+    selected_topic_id: str | None = None
+    evidence_gap: bool = False
+    failure_reason: str = ""
+    offer_support_choice: bool = False
+    diagnostic_turn_count: int = Field(default=0, ge=0)
+    diagnostic_notes: list[str] = Field(default_factory=list)
+
+
+class IntentUpdate(GapUpdate):
+    request_mode: Literal["standard", "explore", "refine", "locate"] = "standard"
+    answer_source: Literal["local_prompt", "no_evidence"] | None = None
     pending_requests: list[str] = Field(default_factory=list)
     memory_action: Literal["new", "continue", "revise", "pause"] = "new"
     prior_query: str | None = None
@@ -41,6 +56,7 @@ class IntentUpdate(NodeUpdate):
 
 
 class RetrievalUpdate(NodeUpdate):
+    candidate_topics: list[dict] = Field(default_factory=list)
     retrieved_parents: list[HydratedParent]
     web_hits: list[WebSearchHit]
     used_web_fallback: bool
@@ -50,14 +66,11 @@ class RetrievalUpdate(NodeUpdate):
     search_query: str
 
 
-class AnswerUpdate(NodeUpdate):
+class AnswerUpdate(GapUpdate):
     answer: str
     needs_clarification: bool = False
     fallback_reason: Literal["weak_evidence"] | None = None
-    diagnostic_turn_count: int = Field(default=0, ge=0)
-    diagnostic_notes: list[str] = Field(default_factory=list)
     generation_failed: bool = False
-    offer_support_choice: bool = False
     trace: list[TraceStep] = Field(default_factory=list)
     used_web_fallback: bool = False
     answer_source: Literal["groq", "deepseek", "local_excerpt", "local_prompt", "no_evidence", "official_catalog"] | None = None
@@ -78,7 +91,16 @@ class GenerationResult(BaseModel):
     text: str
 
 
+class NoEvidenceDecision(NodeUpdate):
+    action: Literal["general_safe", "clarify_from_found", "offer_ticket"]
+    is_general_concept_only: bool
+    reply_text: str
+    offered_topic_ids: list[str]
+
+
 class IntentDecision(NodeUpdate):
+    request_mode: Literal["standard", "explore", "refine", "locate"] = "standard"
+    selected_topic_id: str | None = None
     memory_action: Literal["new", "continue", "revise", "pause"] = "new"
     reply_language: Literal["en", "hi", "hinglish"] | None = None
     intent: Literal["conversation", "banking", "troubleshooting", "explicit_escalation", "out_of_scope", "clarification"]
@@ -90,6 +112,9 @@ class IntentDecision(NodeUpdate):
 
 
 class PlannedIntent(IntentDecision):
+    request_mode: Literal["standard", "explore", "refine", "locate"]
+    reply_language: Literal["en", "hi", "hinglish"] | None
+    selected_topic_id: str | None
     memory_action: Literal["new", "continue", "revise", "pause"]
     # Strict provider schema. Missing scope must be settled before retrieval.
     subqueries: list[str]

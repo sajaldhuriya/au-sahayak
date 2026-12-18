@@ -31,7 +31,7 @@ _META = set(("error intent rewritten clarification model provider source digest 
              "connect_ms tls_ms headers_ms ttft_ms after_send_ms stream_ms parse_ms request_ms "
              "router_chars translated expected_ids returned_ids page_url generation_ms review_ms "
              "retrieval_ms safety_ms web_ms llm_calls missing_usage total_ms first_token_ms "
-             "first_visible_ms rejected_ids").split())
+             "first_visible_ms rejected_ids finish_reason missing_count").split())
 _TOKEN = re.compile(r"^[\w.,:/+-]{1,160}$")
 _PRIVATE = re.compile(
     r"(?i)\b(?:otp|cvv|m?pin|password|passcode|secret|api[_ -]?key|bearer)\b[\s:=]+(?:is\s+)?[^\s,;]+"
@@ -298,7 +298,7 @@ def model_call(role, runnable, messages, *, model_name=None):
             else:
                 # Approximate message tokens plus structured-output schema overhead.
                 inputs = len(json.dumps(messages, ensure_ascii=False, default=str).encode()) // 3 + 1024
-                with provider_budget.admission("groq", inputs, 700):
+                with provider_budget.admission("groq", inputs, 1500):
                     try:
                         if isinstance(runnable, Runnable):
                             result = runnable.invoke(messages, config={"callbacks": [meter]})

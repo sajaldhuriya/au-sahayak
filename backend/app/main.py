@@ -38,7 +38,10 @@ async def lifespan(app: FastAPI):
         app.state.refresh = RefreshManager(app.state.semantic_cache.db_path)
         app.state.monitor = Monitor(app.state.workflow.nodes)
         app.state.monitor.start()
-        app.state.refresh.start_scheduler()
+        if settings.AU_ENV == "local":
+            app.state.refresh.start_scheduler()
+        else:
+            app.state.refresh.state.update(daily=False, due=None)
         if production:
             app.state.retention = Retention()
             app.state.retention.worker.start()
@@ -64,9 +67,10 @@ def _initialize_services(app: FastAPI, live_client):
     cluster_manager = TicketClusterManager(dense_model=dense_model)
     workflow = AUSahayakWorkflow(retriever=retriever, cluster_manager=cluster_manager, live_client=live_client)
     # Keep the browser out of standalone graphs and evaluation runs.
-    from app.retrieval.official_browser import SitemapRanker
-    workflow.nodes.web_fallback.page_selector = workflow.nodes._generate
-    workflow.nodes.web_fallback.ranker = SitemapRanker(dense_model)
+    if settings.WEB_FALLBACK_ENABLED:
+        from app.retrieval.official_browser import SitemapRanker
+        workflow.nodes.web_fallback.page_selector = workflow.nodes._generate
+        workflow.nodes.web_fallback.ranker = SitemapRanker(dense_model)
     semantic_cache = SemanticCache(dense_model=dense_model)
     sessions = SessionStore()
     telemetry = TelemetryStore()
@@ -176,5 +180,5 @@ async def health_check(request: Request, response: Response):
         "answer_cache_enabled": settings.ANSWER_CACHE_ENABLED,
         "fallback_configured": bool(nodes._backup),
         "fallback_provider": "groq" if nodes._backup else None,
-        "web_search_configured": DDGS is not None or bool(getattr(getattr(nodes, "web_fallback", None), "page_selector", None)),
+        "web_search_configured": settings.WEB_FALLBACK_ENABLED and (DDGS is not None or bool(getattr(getattr(nodes, "web_fallback", None), "page_selector", None))),
     }

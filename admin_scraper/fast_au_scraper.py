@@ -102,12 +102,41 @@ def detect_language(url: str) -> str:
     return "en"
 
 
+def reviewed_blog(url):
+    path = os.getenv("AU_BLOG_REVIEWS")
+    if not path or not url.startswith(BASE_URL + "/"):
+        return None
+    try:
+        item = json.loads(Path(path).read_text(encoding="utf8"))[url]
+        today = datetime.now(timezone.utc).date().isoformat()
+        if (item["topic"] in ("education", "safety") and item["reviewer"].strip()
+                and datetime.strptime(item["reviewed"], "%Y-%m-%d").date().isoformat() <= today
+                < datetime.strptime(item["expires"], "%Y-%m-%d").date().isoformat()
+                and re.fullmatch("[a-f0-9]{64}", item["sha256"])):
+            return item
+    except (OSError, KeyError, AttributeError, TypeError, ValueError):
+        pass
+    return None
+
+
+def trace_drop(row):
+    if path := os.getenv("AU_EXTRACTION_TRACE"):
+        with open(path, "a", encoding="utf8") as out:
+            out.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
 def is_rag_relevant_url(url: str) -> bool:
     if url.lower().endswith((".pdf", ".jpg", ".jpeg", ".png", ".mp3", ".mp4", ".zip")):
         return False
     if detect_language(url) not in ALLOWED_LANGUAGES:
         return False
+    if re.search(r"/blogs?(?:/|$)", urlparse(url).path, re.I):
+        if reviewed_blog(url):
+            return True
+        trace_drop(dict(url=url, reason="blog_unreviewed_or_expired"))
+        return False
     if EXCLUDED_URL_PATTERNS.search(urlparse(url).path):
+        trace_drop(dict(url=url, reason="excluded_path"))
         return False
     return True
 
@@ -352,13 +381,27 @@ def find_nearest_heading(element) -> str:
 def clean_and_extract(html: str, url: str, lastmod: str) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
 
-    for tag in soup(["script", "style", "noscript", "header", "footer", "nav", "svg", "iframe", "form", "aside"]):
+    trace = dict(url=url, sha256=hashlib.sha256(html.encode()).hexdigest(),
+                 rendered_chars=len(soup.get_text(" ", strip=True)),
+                 expanded=len(soup.select('[aria-expanded="true"]')),
+                 collapsed=len(soup.select('[aria-expanded="false"]')), removed=[], sections=[])
+    blog = re.search(r"/blogs?(?:/|$)", urlparse(url).path, re.I)
+    review = reviewed_blog(url) if blog else None
+    if blog and (not review or trace["sha256"] != review["sha256"]):
+        trace_drop(dict(trace, reason="blog_review_missing_expired_or_changed"))
+        return []
+
+    def suppressed(tag, reason):
+        trace["removed"].append(dict(tag=tag.name, chars=len(tag.get_text()), reason=reason))
         tag.decompose()
+
+    for tag in soup(["script", "style", "noscript", "header", "footer", "nav", "svg", "iframe", "form", "aside"]):
+        suppressed(tag, "excluded_tag")
     for noisy_el in soup.select(
         '[class*="cookie"], [class*="modal"], [class*="search-overlay"], '
         '[class*="chat-widget"], [id*="footer"], [class*="calculator"], [class*="blog-list"]'
     ):
-        noisy_el.decompose()
+        suppressed(noisy_el, "noise_selector")
 
     title = soup.title.string.strip() if soup.title and soup.title.string else ""
     main_content = soup.find("main") or soup.body or soup
@@ -400,6 +443,7 @@ def clean_and_extract(html: str, url: str, lastmod: str) -> list[dict]:
         for h_tag in heading_tags:
             section_title = re.sub(r"\s+", " ", h_tag.get_text(" ", strip=True))
             if not section_title or is_boilerplate_heading(section_title):
+                trace["sections"].append(dict(heading=section_title, reason="empty_or_boilerplate"))
                 continue
 
             parts = []
@@ -409,6 +453,8 @@ def clean_and_extract(html: str, url: str, lastmod: str) -> list[dict]:
                 curr = curr.find_next_sibling()
 
             body_md = clean_markdown_text(md("".join(parts), strip=["a", "img"]))
+            trace["sections"].append(dict(heading=section_title, chars=len(body_md),
+                                          reason="under_50" if len(body_md)<50 else "kept"))
             if len(body_md) < 50:
                 continue
 
@@ -449,6 +495,11 @@ def clean_and_extract(html: str, url: str, lastmod: str) -> list[dict]:
             "last_scraped_at": now_iso,
         })
 
+    if review:
+        for record in records:
+            record.update(source_type="blog", review=review)
+    trace_drop(dict(trace, reason="saved" if records else "no_eligible_sections",
+                    hashes=[r["content_hash"] for r in records]))
     return records
 
 

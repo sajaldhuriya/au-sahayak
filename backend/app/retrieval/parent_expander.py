@@ -139,6 +139,25 @@ class ParentExpander:
             for _, row in matches[:2]
         ]
 
+    def schedule_row(self, url, query):
+        from app.retrieval.calibration import terms
+        facets = terms(query) - terms(url) - set("amount minimum maximum percentage fees fee charges charge".split())
+        with closing(sqlite3.connect(self.parent_db_path.resolve().as_uri()+"?mode=ro", uri=True)) as conn:
+            rows = conn.execute("""SELECT parent_id,record_id,url,base_url,category,sub_topic,title,
+                                   full_text,documents_json FROM parent_chunks
+                                   WHERE base_url=? ORDER BY url,parent_id""", (url,))
+            for row in rows:
+                text = row[7]
+                if not re.search(r"(?i)schedule of charges", text):
+                    continue
+                if not any(facets & terms(line) and re.search(r"(?i)\b(fees?|charges?|rates?|limits?)\b",line)
+                           for line in text.splitlines()):
+                    continue
+                return HydratedParent(parent_id=row[0],record_id=row[1],url=row[2],base_url=row[3],
+                                      category=row[4],sub_topic=row[5],title=row[6],full_text=text,
+                                      matched_child_text="",documents=json.loads(row[8] or "[]"),score=1.0)
+        return None
+
     def matching_product_listings(self, query: str) -> list[HydratedParent]:
         if not OVERVIEW_QUERY.search(query) or not self.parent_db_path.exists():
             return []
@@ -179,22 +198,39 @@ class AUBankRetriever:
     ) -> RetrievalResponse:
         start = perf_counter()
         targets = self.expander.named_pages(query) if isinstance(self.expander, ParentExpander) else []
-        children = self.searcher.search(
-            query=query,
-            current_url=current_url,
-            category=category,
-            top_k=settings.RRF_TOP_K,
-            **({"target_urls": targets} if targets else {}),
-        )
+        from concurrent.futures import ThreadPoolExecutor
+        from contextvars import copy_context
+        from itertools import zip_longest
+        from .calibration import schedule_urls, source_type
+
+        schedules = []
+        if isinstance(self.expander, ParentExpander) and self.expander.parent_db_path.is_file():
+            path = self.expander.parent_db_path
+            try:
+                catalog = _catalog_urls(path, (path.stat().st_mtime_ns, 0))
+                schedules = schedule_urls(original_query or query, catalog) or schedule_urls(query, catalog)
+            except (OSError, sqlite3.Error):
+                event("retrieval.catalog", "unavailable")
+        def search(text, scoped):
+            return self.searcher.search(query=text, current_url=current_url, category=category,
+                                        top_k=settings.RRF_TOP_K,
+                                        **({"target_urls": targets} if scoped and targets else {}))
+
         if original_query and original_query.casefold().strip() != query.casefold().strip():
-            # Score both lexical variants. Keep the original for spelling, numbers
-            # and negations that a rewrite may have dropped.
-            alternate = self.searcher.search(query=original_query, current_url=current_url,
-                                             category=category, top_k=settings.RRF_TOP_K)
-            by_id = {c.point_id: c for c in children}
-            for child in alternate:
-                by_id.setdefault(child.point_id, child)
-            children = list(by_id.values())
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                raw = pool.submit(copy_context().run, search, original_query, False)
+                primary = search(query, True)
+                alternate = raw.result()
+            ranked("raw", alternate)
+            ranked("rewrite", primary)
+            by_id = {}
+            for pair in zip_longest(primary, alternate):
+                for child in pair:
+                    if child:
+                        by_id.setdefault(child.point_id, child)
+            children = list(by_id.values())[:settings.RRF_TOP_K]
+        else:
+            children = search(query, True)
         searched = perf_counter()
         ranked("hybrid", children)
         # The English cross-encoder scores the standalone query. Appending
@@ -230,6 +266,19 @@ class AUBankRetriever:
             ordered.extend(parent for parent in parents if parent.parent_id not in direct_ids)
             parents = ordered[:top_n]
 
+        # Exact catalog matches are a separate evidence route, like schedule columns.
+        # Never promote an unrelated date or variant on the strength of the URL alone.
+        if schedules and top_n >= 2:
+            present = {p.base_url for p in parents if p.score >= settings.RETRIEVAL_CONFIDENCE_THRESHOLD}
+            for url in schedules:
+                if url in present:
+                    continue
+                extra = self.expander.schedule_row(url, query)
+                if extra:
+                    rest = [p for p in parents if p.parent_id != extra.parent_id]
+                    parents = (rest[:1] + [extra] + rest[1:])[:top_n]
+                    event("retrieval.schedule", "paired")
+        parents.sort(key=lambda p: source_type(p.url) == "blog")
         ranks = {}
         for position, child in enumerate(children, 1):
             ranks.setdefault(child.parent_id, position)

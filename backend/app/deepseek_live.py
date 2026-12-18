@@ -149,7 +149,7 @@ class DeepSeekLive:
         turns = [{"role": "user" if role == "human" else role, "content": content}
                  for role, content in messages]
         payload = {"model": self.model, "messages": turns, "temperature": 0.1,
-                   "max_tokens": 1500, "thinking": {"type": "disabled"}}
+                   "max_tokens": 2400 if self.schema and self.schema.__name__ == "LiveDraft" else 1500, "thinking": {"type": "disabled"}}
         if self.schema:
             turns[0]["content"] += "\nReturn only one JSON object matching this JSON Schema:\n" + _schema_prompt(self.schema)
             payload["response_format"] = {"type": "json_object"}
@@ -220,5 +220,6 @@ class DeepSeekLive:
             usage(self.model, tokens)
         text = "".join(parts)
         if not done or finish != "stop" or not text.strip():
+            timing.fields["finish_reason"] = finish if finish in {"length", "stop", "content_filter"} else "unknown"
             raise ModelUnavailable("incomplete DeepSeek response")
         return text

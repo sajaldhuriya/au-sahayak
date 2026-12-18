@@ -15,7 +15,9 @@ from langchain_core.exceptions import OutputParserException
 from pydantic import ValidationError
 
 from app.config import settings
-from app.graph import dialogue, offline, prompts as rag_prompts
+from app.graph import dialogue, offline, prompts as rag_prompts, triage
+from app.graph.updates import NoEvidenceDecision
+from app.guardrails import grounding
 from app.observability import capture, event, evidence, model_call, ranked, span
 from app.graph.conversation import RESPONSES, conversation_kind
 from app.graph.state import AgentState, CitationItem, IntentType
@@ -118,6 +120,7 @@ def india_today():
 class VerificationBudget:
     """Per-request limits shared by the original, expanded, cached and live drafts."""
     failures: set[str] = field(default_factory=set)
+    last_failure: str = ""
     repaired: bool = False
     rechecked: bool = False
     stopped: bool = False
@@ -156,7 +159,8 @@ class GraphNodes:
         self._backup = {}
         self.llm = live_client or self._init_llm()
         if live_client:
-            self.web_fallback.use_groq_browser = False
+            if settings.WEB_FALLBACK_ENABLED:
+                self.web_fallback.use_groq_browser = False
             if (getattr(live_client, "allow_fallback", False) and settings.GROQ_FAILOVER_ENABLED
                     and settings.GROQ_API_KEY and settings.LLM_MODEL_NAME.strip()):
                 self._backup_name = settings.LLM_MODEL_NAME.strip()
@@ -164,6 +168,7 @@ class GraphNodes:
                 self._backup = self._bindings(backup, self._backup_name)
         primary = self._bindings(self.llm, self._primary_name)
         self._safety = primary.get("safety")
+        self._triage = primary.get("no_evidence_triage")
         self._intent_router = primary.get("classify_rewrite")
         self._evidence_writer = primary.get("grounded")
         self._claim_reviewer = primary.get("verify_claims")
@@ -180,6 +185,7 @@ class GraphNodes:
             "generate": client,
             "safety": client.with_structured_output(safety.SafetyDecision, **options),
             "classify_rewrite": client.with_structured_output(PlannedIntent, **options),
+            "no_evidence_triage": client.with_structured_output(NoEvidenceDecision, **options),
             "grounded": client.with_structured_output(LiveDraft, **options),
             "verify_claims": client.with_structured_output(SingleRequestAudit, **options),
             "verify_requests": client.with_structured_output(ClaimAudit, **options),
@@ -197,9 +203,11 @@ class GraphNodes:
             self._last_provider.set(getattr(runnable, "provider", "groq"))
             return response
 
-        return self.health.invoke(role, messages, (
-            (self._primary_name, primary), (self._backup_name, self._backup.get(role)),
-        ), invoke)
+        candidates = [(self._primary_name, primary), (self._backup_name, self._backup.get(role))]
+        if role == "no_evidence_triage":
+            candidates = [(name, client) for name, client in candidates
+                          if client is not None and self.health.ready(name)][:1]
+        return self.health.invoke(role, messages, candidates, invoke)
 
     def screen_request(self, query, history, parent, category):
         try:
@@ -238,7 +246,7 @@ class GraphNodes:
                 api_key=api_key,
                 model_name=model_name,
                 temperature=0.1,
-                max_tokens=700,
+                max_tokens=1500,
                 timeout=10,
                 max_retries=0,
                 reasoning_effort="low" if model_name.startswith("openai/gpt-oss-") else None,
@@ -297,12 +305,37 @@ class GraphNodes:
 
     def classify_turn_node(self, state: AgentState) -> dict:
         query = state.sanitized_query
-        if not state.pending_requests and not state.support_choice and (dialogue.REFUSE.search(query) or dialogue.resolved(query)):
-            return self.local_route(state)
+        if not state.support_choice:
+            if help_text := triage.ticket_help(query, state.language):
+                return dict(intent="conversation", classifier="local_rules", memory_action="pause",
+                            pending_requests=state.pending_requests, answer_source="local_prompt", answer=help_text)
+            if topic := triage.offered_topic(state):
+                return triage.focus(topic, state.language, "local_rules", None)
+            kind = conversation_kind(query)
+            if not state.pending_requests and dialogue.resolved(query):
+                return self.direct_reply(state, "resolved")
+            if not state.pending_requests and not state.diagnostic_notes and kind in {
+                    "greeting", "thanks", "goodbye", "acknowledgement"}:
+                return self.direct_reply(state, kind)
+            rejected = bool(state.offered_topic_ids and triage.REJECT.fullmatch(query.strip()))
+            if rejected or dialogue.explicit(query) or (state.failure_reason and dialogue.REFUSE.search(query)):
+                return dict(intent="faq_inquiry", classifier="local_rules",
+                            **triage.support(state, state.failure_reason or "requested", rejected=rejected))
+            if not state.pending_requests and dialogue.REFUSE.search(query):
+                return self.local_route(state)
+        if state.support_choice == "continue" and state.failure_reason:
+            message = {"en": "What other detail would you like to check?",
+                       "hi": "आप और किस बात की जानकारी चाहते हैं?",
+                       "hinglish": "Aap aur kya check karna chahenge?"}
+            return dict(intent="faq_inquiry", classifier="local_rules", answer_source="local_prompt",
+                        memory_action="pause", needs_clarification=True, answer=message[state.language],
+                        diagnostic_notes=[], diagnostic_turn_count=0)
         if state.support_choice == "continue":
             return {"intent": "troubleshooting", "search_query": state.search_query,
                     "classifier": "local_rules"}
         def unavailable():
+            if kind := conversation_kind(query):
+                return self.direct_reply(state, kind)
             if not state.pending_requests:
                 return self.local_route(state)
             event("memory.resolve", "unavailable")
@@ -320,13 +353,15 @@ class GraphNodes:
             "unanswered_user_requests": state.pending_requests,
             "recent_conversation": self.recent_conversation(state),
             "recent_source_labels": list(state.discovery_hints.values())[:3],
+            "offered_topics": [{"id": t["id"], "title": t["title"]} for t in state.candidate_topics
+                               if t["id"] in state.offered_topic_ids] or None,
             "explicit_previous_question": sanitize_pii(state.prior_query or "")[0][:350],
             "active_issue": state.diagnostic_notes[:1],
             "product_page": state.product_context,
             "language": state.language,
             "message": query[:2000],
         }
-        model_input = json.dumps({k: v for k, v in context.items() if v}, ensure_ascii=False, separators=(",", ":"))
+        model_input = json.dumps({k: v for k, v in context.items() if v is not None}, ensure_ascii=False, separators=(",", ":"))
         try:
             decision = IntentDecision.model_validate(self._call("classify_rewrite", self._intent_router, [
                 ("system", rag_prompts.ROUTER),
@@ -343,11 +378,19 @@ class GraphNodes:
         reply_language = decision.reply_language or state.language
         action = decision.memory_action if state.pending_requests else "new"
         if decision.intent == "conversation":
-            action = "pause" if action == "pause" else "new"
-        elif action == "pause" or decision.intent not in {"banking", "clarification"}:
+            kind = decision.conversation_kind or conversation_kind(query) or "acknowledgement"
+            return self.direct_reply(state, kind, reply_language, self._last_provider.get())
+        topic = triage.offered_topic(state, decision.selected_topic_id)
+        if topic and decision.intent in {"banking", "clarification"}:
+            return triage.focus(topic, reply_language, self._last_provider.get(),
+                                self.safe_search_query(decision.search_query))
+        if state.pending_requests and query.strip().casefold() == state.pending_requests[-1].strip().casefold():
+            action = "new"
+        if action == "pause" or decision.intent not in {"banking", "clarification"}:
             action = "new"
         active = state.pending_requests if action != "new" else []
-        route = {"classifier": self._last_provider.get(), "memory_action": action, "pending_requests": active}
+        route = {"classifier": self._last_provider.get(), "memory_action": action, "pending_requests": active,
+                 "request_mode": decision.request_mode}
         if state.pending_requests:
             route.update(prior_query=active[0] if action == "continue" else None, cached_answer=None)
             event("memory.resolve", action, count=len(active))
@@ -356,8 +399,18 @@ class GraphNodes:
             route.update(language=reply_language, cached_answer=None)
         if GENERAL_AI_QUESTION.fullmatch(query):
             return {**route, "intent": "out_of_scope", "answer": SCOPE_REPLY.get(reply_language, SCOPE_REPLY["en"])}
-        if decision.intent == "conversation":
-            return {**route, "intent": "conversation", "conversation_kind": decision.conversation_kind}
+        if state.failure_reason:
+            if active:
+                route.update(gap_attempts=state.gap_attempts + 1)
+            else:
+                route.update(gap_attempts=0, offered_topic_ids=[], candidate_topics=[], rejected_topic_ids=[],
+                             failure_reason="", diagnostic_notes=[], diagnostic_turn_count=0)
+        if decision.request_mode == "explore" and active and decision.intent in {"banking", "clarification"}:
+            if decision.needs_scope and not decision.search_query:
+                return {**route, "intent": "faq_inquiry", **triage.goal_prompt(state)}
+            return {**route, "intent": "faq_inquiry", "search_query": self.safe_search_query(decision.search_query)}
+        if active and state.failure_reason and decision.intent in {"banking", "clarification"}:
+            return {**route, "intent": "faq_inquiry", "search_query": self.safe_search_query(decision.search_query)}
         if decision.needs_scope and decision.intent in {"banking", "clarification"}:
             question = (decision.clarification or "").strip()
             valid = (question.endswith("?") and question.count("?") == 1 and len(question) <= 200
@@ -365,6 +418,8 @@ class GraphNodes:
                      and not sanitize_pii(question)[1]
                      and not any(question.casefold() == turn["content"].strip().casefold()
                                  for turn in state.chat_history[-6:] if turn["role"] == "assistant"))
+            if not valid and decision.request_mode == "explore":
+                return {**route, "intent": "faq_inquiry", **triage.goal_prompt(state)}
             if not valid:
                 question = {
                     "en": "Which product or variant do you mean? Please share only its name.",
@@ -414,9 +469,9 @@ class GraphNodes:
         route = {"classifier": "classifier_fallback"}
         text = offline.normalize(query)
         if dialogue.resolved(query):
-            return {**route, "intent": "conversation", "conversation_kind": "resolved"}
+            return GraphNodes.direct_reply(state, "resolved")
         if kind := conversation_kind(query) or offline.small_talk(text):
-            return {**route, "intent": "conversation", "conversation_kind": kind}
+            return GraphNodes.direct_reply(state, kind)
         decline = {**route, "intent": "out_of_scope", "answer": SCOPE_REPLY.get(state.language, SCOPE_REPLY["en"])}
         if GENERAL_AI_QUESTION.fullmatch(query) or offline.outside(text):
             return decline
@@ -438,7 +493,8 @@ class GraphNodes:
 
     @staticmethod
     def route_after_classification(state: AgentState) -> str:
-        if state.answer and (state.intent == "out_of_scope" or state.needs_clarification):
+        if state.answer and (state.intent in {"conversation", "out_of_scope"} or state.needs_clarification
+                             or state.answer_source == "local_prompt"):
             return "direct"
         if state.intent == "faq_inquiry" and state.cached_answer and state.cached_citations:
             return "cache"
@@ -454,31 +510,49 @@ class GraphNodes:
         return {"answer": validate_output_answer(state.cached_answer, [], [], citation_urls=urls),
                 "citations": state.cached_citations}
 
-    def conversation_node(self, state: AgentState) -> dict:
-        responses = RESPONSES.get(state.language, RESPONSES["en"])
-        kind = state.conversation_kind or conversation_kind(state.sanitized_query) or "acknowledgement"
-        fallback = responses[kind]
-        generated = None
-        # Only reuse localized UI copy for a standalone courtesy. Preserve
-        # generative replies for personal, mixed, or context-dependent turns.
-        simple = (kind in {"greeting", "thanks", "goodbye", "acknowledgement"}
-                  and state.conversation_kind == conversation_kind(state.sanitized_query)
-                  and not state.pending_requests and not state.diagnostic_notes)
-        if simple:
-            event("conversation.reply", "local_prompt", kind=kind)
-        elif self.llm is not None or self._backup:
-            generated = self._generate(
-                rag_prompts.CONVERSATION,
-                f"Language: {state.language}\nIntent: {kind}\nMessage: {state.sanitized_query[:350]}",
-            )
-        if generated and len(generated) <= 500 and not re.search(r"https?://|www\.", generated, re.I):
-            text, source = validate_output_answer(generated, [], []), self._last_provider.get()
-        else:
-            text, source = fallback, "local_prompt"
-        result = {"answer": text, "answer_source": source}
+    @staticmethod
+    def direct_reply(state, kind, language=None, classifier="local_rules"):
+        language = language or state.language
+        responses = RESPONSES.get(language, RESPONSES["en"])
+        result = dict(intent="conversation", classifier=classifier, conversation_kind=kind,
+                      language=language, answer=responses.get(kind, responses["acknowledgement"]),
+                      answer_source="local_prompt", memory_action="pause", pending_requests=state.pending_requests)
         if kind == "resolved":
             result.update(diagnostic_turn_count=0, diagnostic_notes=[])
         return result
+
+    def conversation_node(self, state: AgentState) -> dict:
+        kind = state.conversation_kind or conversation_kind(state.sanitized_query) or "acknowledgement"
+        reply = self.direct_reply(state, kind)
+        return {k: v for k, v in reply.items() if k in {
+            "answer", "answer_source", "diagnostic_turn_count", "diagnostic_notes"}}
+
+    def no_evidence_triage_node(self, state: AgentState) -> dict:
+        reason = state.failure_reason or "insufficient_evidence"
+        query = state.sanitized_query
+        rejected = bool(state.offered_topic_ids and triage.REJECT.fullmatch(query.strip()))
+        if rejected or dialogue.explicit(query) or dialogue.REFUSE.search(query) or reason == "conflict":
+            return triage.support(state, reason, rejected=rejected)
+        if state.request_mode == "explore" and state.gap_attempts < 2:
+            return triage.goal_prompt(state)
+        if state.request_mode == "locate":
+            return triage.locator(state)
+        if (state.gap_attempts >= 2 or reason == "provider_unavailable" or state.selected_topic_id
+                or (not state.candidate_topics and not triage.CONCEPT.fullmatch(query))
+                or (self._triage is None and not self._backup)):
+            return triage.unavailable(state, reason)
+        payload = dict(language=state.language, original_question=query,
+                       unanswered_user_requests=state.pending_requests, failure_reason=reason,
+                       gap_attempts=state.gap_attempts, already_offered_ids=state.offered_topic_ids,
+                       candidate_topics=state.candidate_topics[:3])
+        try:
+            decision = NoEvidenceDecision.model_validate(self._call("no_evidence_triage", self._triage, [
+                ("system", rag_prompts.TRIAGE_NO_EVIDENCE),
+                ("human", json.dumps(payload, ensure_ascii=False, separators=(",", ":"))),
+            ]))
+        except (ModelUnavailable, OutputParserException, ValidationError):
+            return triage.unavailable(state, reason)
+        return triage.render(state, decision)
 
     @staticmethod
     def english_terms(text):
@@ -491,6 +565,8 @@ class GraphNodes:
         # Reply preferences are independent of the language of the search index.
         if state.support_choice == "continue" and state.search_query and self.english_terms(candidate):
             event("english_search", "continued")
+            return candidate
+        if state.selected_topic_id and self.english_terms(candidate):
             return candidate
         routed = state.classifier in ("groq", "deepseek")
         if self.english_terms(candidate) and (
@@ -552,11 +628,24 @@ class GraphNodes:
                         top_confidence=0.0, citations=[], trace=list(state.trace), search_query="")
         capture("query", original=state.sanitized_query, rewritten_query=search_query)
         checkpoint("retrieving")
+        # Preserve a short English product name as the primary search. Do not
+        # let speculative attributes in the rewrite displace exact title hits.
+        raw = state.sanitized_query.strip(" .!?")
+        short_name = (not state.pending_requests and not state.selected_topic_id and not state.prior_query
+                      and self.english_terms(raw) and 2 <= len(raw.split()) <= 4
+                      and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9 &-]*", raw)
+                      and not re.search(r"(?i)\b(what|how|which|when|why|who|can|tell|show|my|this|that|it|please)\b", raw)
+                      and raw.casefold() in search_query.casefold())
+        dual = (settings.DUAL_SEARCH and not state.prior_query and not state.pending_requests
+                and not state.selected_topic_id and self.english_terms(raw))
+        if short_name:
+            event("query.product", "original")
+            search_query = raw
         retrieval_res = self.retriever.retrieve(
             query=search_query,
-            # Keep one English search. Do not add the untranslated customer text.
-            original_query=None,
-            current_url=state.current_url,
+            original_query=state.sanitized_query if dual and not short_name else None,
+            current_url=next((t["url"] for t in state.candidate_topics
+                              if t["id"] == state.selected_topic_id), state.current_url),
             category=state.category,
             top_n=getattr(settings, "FINAL_PARENT_TOP_N", 5),
         )
@@ -576,7 +665,10 @@ class GraphNodes:
                 TraceStep(stage="hydrate", elapsedMs=round(timings.hydrate_ms, 1), count=len(parents)),
             ))
         from app.retrieval.calibration import select_evidence
+        unfiltered = parents
         selected = select_evidence(search_query, parents, self.confidence_threshold)
+        if state.selected_topic_id:
+            selected = sorted(selected, key=lambda p: p.parent_id != state.selected_topic_id)
         selected_ids = {p.parent_id for p in selected}
         top_score = selected[0].score if selected else 0.0
 
@@ -585,7 +677,7 @@ class GraphNodes:
                   parent=parent.parent_id, score=parent.score, threshold=self.confidence_threshold,
                   chars=len(parent.full_text))
         parents = selected
-        if state.intent == "faq_inquiry" and state.subqueries:
+        if state.intent == "faq_inquiry" and state.subqueries and not short_name:
             groups = [selected]
             parts = {}
             primary_key = " ".join(search_query.casefold().split())
@@ -616,9 +708,11 @@ class GraphNodes:
                         mixed.setdefault(parent.parent_id, parent)
             parents = list(mixed.values())[:6]
             event("retrieval.compound", "complete", count=len(groups) - 1, selected=len(parents))
+        candidates = triage.topics([*parents, *unfiltered])
         ranked("selected", parents)
         return {
             "retrieved_parents": parents,
+            "candidate_topics": candidates or state.candidate_topics,
             "web_hits": [],
             "used_web_fallback": False,
             "top_confidence": top_score,
@@ -642,18 +736,31 @@ class GraphNodes:
         return "\n\n---\n\n".join(blocks)
 
     def draft_grounded(self, state, sources, *, gaps=None, recovery=None, repair_reason=None):
+        from app.retrieval.calibration import disputed_rates, source_type
+
+        def missing(reason):
+            if recovery is not None:
+                recovery.last_failure = reason
+            if gaps is not None:
+                gaps.append("missing_evidence")
+            event("evidence_gap", "seek_evidence", reason=reason)
+
         def recover(reason, feedback=None):
             # One shared regeneration budget across local, cached and fresh evidence.
             # The retry sees no rejected text and passes the complete review pipeline.
+            if reason not in rag_prompts.REPAIR_HINTS:
+                return missing(reason)
             if recovery is not None:
                 recovery.rejected(reason)
             if recovery is None or recovery.stopped or recovery.repaired or repair_reason:
-                return None
+                return missing(reason)
             recovery.repaired = True
             event("writer.repair", "started", reason=reason)
             result = self.draft_grounded(state, sources, gaps=gaps, recovery=recovery,
                                          repair_reason={"check": reason, **(feedback or {})})
             event("writer.repair", "accepted" if result else "rejected", reason=reason)
+            if not result and not gaps:
+                missing(reason)
             return result
 
         if not sources or (self._evidence_writer is None and not self._backup):
@@ -670,7 +777,10 @@ class GraphNodes:
         for item, text in [*disputed, *sources]:
             unique.setdefault((item.url, item.title, text), (item, text))
         sources = list(unique.values())
+        if not getattr(state, "selected_topic_id", None):
+            sources.sort(key=lambda pair: source_type(pair[0].url) == "blog")
         evidence(sources)
+        pairs = disputed_rates(sources, state.search_query or state.sanitized_query)
 
         def conflict():
             if recovery is not None:
@@ -684,28 +794,33 @@ class GraphNodes:
                 ("system", rag_prompts.WRITER + rag_prompts.LIVE_CONFLICT + ("\n" + rag_prompts.REPAIR if repair_reason else "")),
                 ("human", json.dumps({
                     "as_of_ist": as_of, "prior_conflict": bool(disputed),
-                    "language": state.language, "question": state.sanitized_query,
-                    **({"standalone_question": state.search_query} if state.search_query
-                       and state.search_query != state.sanitized_query else {}),
-                    **({"unanswered_user_requests": state.pending_requests} if state.pending_requests else {}),
-                    **({"prior": state.prior_query} if state.prior_query
-                       and state.prior_query not in state.pending_requests else {}),
+                    "request_mode": getattr(state, "request_mode", "standard"),
+                    "language": state.language, "original_question": state.sanitized_query,
+                    **({"chosen_topic": sources[0][0].title} if getattr(state, "selected_topic_id", None) else {}),
+                    "search_query": state.search_query or state.sanitized_query,
+                    "unanswered_user_requests": state.pending_requests,
                     **({"failure": repair_reason, "guidance": rag_prompts.REPAIR_HINTS.get(
                         repair_reason["check"], "Check each full identifier, numeric value and unit against its own row."
                     )} if repair_reason else {}),
-                    "sources": [{"number": i, "title": item.title, "text": content}
-                                for i, (item, content) in enumerate(sources, 1)],
+                    "passages": grounding.passage_payload(sources),
                 }, ensure_ascii=False, separators=(",", ":"))),
             ]))
         except ModelUnavailable as exc:
+            if recovery is not None:
+                recovery.last_failure = "provider_unavailable"
             logger.warning("LLM evidence check unavailable (%s).", type(exc).__name__)
             return None
         except (OutputParserException, ValidationError):
             event("writer", "invalid_output")
             return None
         writer_provider = self._last_provider.get()
+        if any(source_type(sources[n-1][0].url) == "blog" for n in draft.source_numbers
+               if 1 <= n <= len(sources)) and any(source_type(i.url) in {"pdf", "schedule"} for i, _ in sources):
+            return conflict()
         if draft.unresolved_conflict:
             return conflict()
+        if getattr(state, "selected_topic_id", None) and draft.claims and 1 not in draft.source_numbers:
+            return missing("chosen_topic_omitted")
         if not draft.claims:
             event("writer", "insufficient_evidence")
             if gaps is not None:
@@ -722,21 +837,41 @@ class GraphNodes:
             event("grounding", "invalid_source")
             return None
         passages = {i: sources[i - 1][1] for i in draft.source_numbers}
-        feedback = {}
         resolved = []
-        verdict = check_claims(draft.claims, passages, state.sanitized_query,
-                               feedback=feedback, resolved=resolved)
-        if verdict != "accepted":
-            event("grounding", verdict, reason="claim", rank=feedback.get("claim_number"),
-                  number=feedback.get("source_number"))
-            return recover(verdict, feedback)
+        dropped_claims = []
+        for index, claim in enumerate(draft.claims, 1):
+            n = claim.source_number
+            verdict = check_claims([claim], {n: passages[n]}, state.sanitized_query,
+                                   resolved=resolved, urls={n: sources[n-1][0].url})
+            if verdict != "accepted":
+                dropped_claims.append(dict(rank=index, source_number=n, reason=verdict,
+                                           summary=sanitize_pii(claim.text)[0][:200]))
+                event("grounding", verdict, reason="claim", rank=index, number=n,
+                      _content={"dropped_claims": json.dumps(dropped_claims[-1:], ensure_ascii=False)})
+        if dropped_claims:
+            first = dropped_claims[0]
+            if all(d["reason"] == "partial_word" for d in dropped_claims):
+                spans = [dict(source_number=d["source_number"], text=line)
+                         for d in dropped_claims for line in passages[d["source_number"]].splitlines()
+                         if draft.claims[d["rank"]-1].quote.strip() in line]
+                if spans:
+                    return recover("quote_boundary", dict(spans=spans[:4]))
+            if not resolved:
+                return missing(first["reason"])
+            selected = [sources[c.source_number-1] for c in resolved]
         # Reject non-displayable text before spending a review call. Reuse the
         # single repair budget and never expose a redacted or unreviewed draft.
         composed = "\n".join(c.text.strip() for c in resolved)
         urls = [item.url for item, _ in selected]
+        spans = [dict(source_number=c.source_number, text=c.quote) for c in resolved]
         if not composed or validate_output_answer(composed, [], [], citation_urls=urls) != composed:
             event("validation", "modified", scope="draft")
-            return recover("output_modified")
+            return missing("output_modified") if dropped_claims else recover("wording", dict(spans=spans))
+        if not dropped_claims:
+            if grounding.decision_missing(state.sanitized_query, composed):
+                return recover("direct_decision_missing", dict(spans=spans))
+            if len({grounding.compact(c.text).casefold() for c in resolved}) != len(resolved):
+                return recover("duplicate", dict(spans=spans))
         # The reviewer and the displayed citations must see identical evidence.
         draft = draft.model_copy(update={"claims": resolved})
         role, reviewer, schema = (
@@ -747,22 +882,31 @@ class GraphNodes:
             event("grounding", "unavailable")
             return None
         if recovery is not None:
-            key = (draft.model_dump_json(), tuple((item.url, item.title, text) for item, text in sources))
+            key = (draft.model_dump_json(), tuple(d["rank"] for d in dropped_claims),
+                   tuple((item.url, item.title, text) for item, text in sources))
             if key in recovery.reviewed:
                 event("grounding.retry", "duplicate_draft")
-                if gaps is not None and repair_reason and repair_reason["check"] == "incomplete":
-                    gaps.append("unresolved_coverage")
-                return None
+                return missing("duplicate_draft")
             recovery.reviewed.add(key)
-        messages = review_messages(state, draft, sources, as_of=as_of, prior_conflict=bool(disputed))
-        turns = len(state.pending_requests) + 1
+        messages = review_messages(state, draft, sources, as_of=as_of, prior_conflict=bool(disputed),
+                                   dropped_claims=dropped_claims)
+        turns = 1 if getattr(state, "request_mode", "") == "refine" else len(state.pending_requests) + 1
         try:
             for attempt in range(2):
                 audit = schema.model_validate(self._call(role, reviewer, messages))
                 verdict = audit.result(len(draft.claims), turns)
+                if verdict == "accepted" and getattr(state, "selected_topic_id", None) and 1 not in draft.source_numbers:
+                    verdict = "incomplete"
+                if verdict == "accepted" and dropped_claims and (
+                        all(grounding.metadata_only(c.text) for c in resolved)
+                        or grounding.decision_missing(state.sanitized_query, composed)
+                        or any(grounding.material_omission(d["summary"], composed) for d in dropped_claims)):
+                    verdict = "incomplete"
                 if verdict == "accepted" and not valid_resolutions(
                         audit, draft, sources, prior_conflict=bool(disputed), as_of=as_of,
                         question=" ".join([*state.pending_requests, state.sanitized_query])):
+                    verdict = "conflict"
+                if verdict == "accepted" and pairs - {(r.chosen, r.alternative) for r in audit.resolutions}:
                     verdict = "conflict"
                 omitted = sorted(set(range(1, len(draft.claims) + 1)) - set(audit.supported_ids))
                 event("grounding.audit", verdict, count=len(draft.claims), retry_count=attempt,
@@ -784,29 +928,21 @@ class GraphNodes:
                 event("review_retry", verdict)
                 messages = [("system", messages[0][1] + "\n" + rag_prompts.RECHECK), *messages[1:]]
         except ModelUnavailable as exc:
+            if recovery is not None:
+                recovery.last_failure = "provider_unavailable"
             logger.warning("LLM claim review unavailable (%s).", type(exc).__name__)
             event("grounding", "unavailable")
             return None
         except (OutputParserException, ValidationError):
             event("grounding", "invalid_output")
             return None
-        event("grounding", verdict, count=len(draft.claims), selected=len(set(audit.supported_ids)))
+        event("grounding", verdict, count=len(draft.claims), selected=len(set(audit.supported_ids)),
+              missing_count=len(audit.missing_aspects),
+              _content={"draft": composed, "missing_aspects": json.dumps(audit.missing_aspects, ensure_ascii=False)})
         if verdict == "conflict":
             return conflict()
-        if verdict == "missing_evidence":
-            if gaps is not None:
-                gaps.append(verdict)
-            return None
-        if verdict == "incomplete" and recovery is not None and (
-                recovery.repaired or recovery.stopped or repair_reason):
-            # The same passages could not yield a complete verified response.
-            # Keep the rejection and allow only new evidence to resolve it.
-            if gaps is not None:
-                gaps.append("unresolved_coverage")
-            event("grounding.retry", "seek_evidence", reason=verdict)
-            return None
-        if verdict in {"unsupported", "incomplete"}:
-            return recover(verdict)
+        if verdict in {"unsupported", "incomplete", "missing_evidence"}:
+            return missing(verdict)
         if verdict != "accepted":
             return None
 
@@ -842,7 +978,14 @@ class GraphNodes:
             }
             return {"answer": prompts.get(state.language, "Could you rephrase your question in English?"),
                     "answer_source": "local_prompt", "needs_clarification": True, "citations": []}
-        local = self.local_evidence(state.retrieved_parents[:6])
+        parents = state.retrieved_parents[:6]
+        if state.selected_topic_id:
+            # Keep conflicting passages available to the auditor.
+            if not parents or parents[0].parent_id != state.selected_topic_id:
+                return triage.unavailable(state, "topic_unavailable")
+        local = self.local_evidence(parents)
+        if state.selected_topic_id and (not local or local[0][0].url != parents[0].url):
+            return triage.unavailable(state, "topic_unavailable")
         return self.answer_with_evidence(state, local)
 
     @staticmethod
@@ -879,7 +1022,15 @@ class GraphNodes:
         if answer := self.draft_grounded(state, local, gaps=gaps, recovery=recovery):
             event("web.gate", "skipped", reason="local_verified")
             return answer
-        # One bounded recovery search, then the existing web fallback. Never relax verification.
+        if recovery.disputed:
+            return triage.support(state, "conflict")
+        if recovery.last_failure == "provider_unavailable":
+            return triage.unavailable(state, recovery.last_failure)
+        if not settings.WEB_FALLBACK_ENABLED:
+            reason = recovery.last_failure or (gaps[-1] if gaps else "validation_failed")
+            event("web.gate", "skipped", reason="disabled")
+            return dict(answer="", evidence_gap=True, failure_reason=reason, citations=[])
+        # Legacy opt-in recovery.
         query = state.search_query or state.sanitized_query
         if gaps and local and (state.subqueries or gaps[-1] in {"conflict", "missing_evidence", "unresolved_coverage"}):
             phrase = self._generate(rag_prompts.EXPAND, json.dumps({
@@ -902,6 +1053,8 @@ class GraphNodes:
                     if result:
                         event("web.gate", "skipped", reason="expanded_local_verified")
                         return result
+        if recovery.disputed:
+            return triage.support(state, "conflict")
         # Only an explicit evidence gap permits a network lookup.
         search = bool(gaps) and gaps[-1] in {
             "no_sources", "insufficient_evidence", "missing_evidence", "conflict", "unresolved_coverage",
@@ -975,9 +1128,7 @@ class GraphNodes:
         if recovery.disputed:
             # A failed follow-up or web challenge cannot erase a prior contradiction.
             event("evidence.conflict", "unresolved", count=len(recovery.disputed))
-            return {"answer": rag_prompts.CONFLICT_REPLY.get(state.language, rag_prompts.CONFLICT_REPLY["en"]),
-                    "answer_source": "no_evidence", "fallback_reason": "weak_evidence",
-                    "citations": [], "trace": trace, "used_web_fallback": bool(web_hits)}
+            return {**triage.support(state, "conflict"), "trace": trace, "used_web_fallback": bool(web_hits)}
 
         if outcome == "challenge":
             unavailable = {
@@ -1035,13 +1186,10 @@ class GraphNodes:
         # The consent UI must not claim any action has already happened.
         if not offer_choice and (self.llm is not None or self._backup):
             system_prompt = rag_prompts.SUPPORT
-            user_prompt = (
-                f"Response Language: {state.language}\n"
-                f"Support choices follow: {offer_choice}\n"
-                f"Recent conversation: {self.recent_conversation(state)}\n"
-                f"Customer Notes So Far: {updated_notes}\n"
-                f"Verified KB Context:\n{context_block or 'No specific troubleshooting article matched.'}"
-            )
+            user_prompt = json.dumps(dict(language=state.language, support_choices_follow=offer_choice,
+                                          recent_conversation=self.recent_conversation(state),
+                                          customer_notes=updated_notes, context=context_block),
+                                     ensure_ascii=False, separators=(",", ":"))
             raw_question = self._generate(system_prompt, user_prompt)
 
         answer_source = self._last_provider.get() if raw_question is not None else "local_prompt"
@@ -1092,6 +1240,9 @@ class GraphNodes:
 
         payload = EscalationPayload(
             session_id=state.session_id,
+            original_question=state.pending_requests[0] if state.pending_requests else all_notes[0],
+            pending_requests=state.pending_requests, candidate_topics=state.candidate_topics,
+            rejected_topic_ids=state.rejected_topic_ids, failure_reason=state.failure_reason,
             user_query=all_notes[0],
             issue_summary=issue_summary,
             category=inferred_category,

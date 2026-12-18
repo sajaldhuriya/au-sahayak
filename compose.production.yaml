@@ -25,15 +25,13 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     restart: unless-stopped
-    security_opt:
-      - seccomp=./backend/chromium-seccomp.json
-    shm_size: 256mb
     stop_grace_period: 45s
     networks: [edge, storage]
     volumes:
       - api_data:/app/data
     environment:
       AU_CONTAINER: "1"
+      WEB_FALLBACK_ENABLED: "false"
       AU_ENV: "${AU_ENV:?required}"
       OPERATIONAL_DB: "${OPERATIONAL_DB:?required}"
       POSTGRES_APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?required}"

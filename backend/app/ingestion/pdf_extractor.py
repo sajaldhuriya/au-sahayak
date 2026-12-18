@@ -98,6 +98,44 @@ def scan_text(page):
         return ""
 
 
+def reading_order(page, original):
+    """Only reflow sustained prose either side of a clear central gutter."""
+    blocks = [b for b in page.get_text("blocks") if b[6] == 0 and b[4].strip()]
+    mid = page.rect.width / 2
+    left = [b for b in blocks if b[2] <= mid]
+    right = [b for b in blocks if b[0] >= mid]
+    wide = [b for b in blocks if b[0] < mid < b[2]]
+    if (any(sum(len(b[4].split()) for b in col) < 40 for col in (left, right))
+            or re.search(r"schedule of charges|description of charges", original, re.I)
+            or any(page.rect.height*.14 < b[1] < page.rect.height*.85 for b in wide)
+            or max(b[2] for b in left) + 8 > min(b[0] for b in right)):
+        return original, []
+    groups = [[b for b in wide if b[1] <= page.rect.height*.14], left, right,
+              [b for b in wide if b[1] > page.rect.height*.14]]
+    order = []
+    parts = []
+    for col, group in enumerate(groups):
+        if not group:
+            continue
+        group.sort(key=lambda b: (b[1], b[0]))
+        parts.append(re.sub(r"➢\s*", "➢ ", "\n".join(b[4].strip() for b in group)))
+        order.extend(dict(block=b[5], column=col, box=list(b[:4]),
+                          lines=len(b[4].splitlines())) for b in group)
+    return "\n\n---\n\n".join(parts), order
+
+
+def edition(data, pages):
+    from app.guardrails.grounding import _calendar_dates
+    normalized = [" ".join(page.split()).casefold() for page in pages]
+    dates = sorted({d.isoformat() for page in pages for line in page.splitlines()
+                    if re.search(r"effective|with effect|\bwef\b", line, re.I)
+                    for d in _calendar_dates(line) if d})
+    key = dict(sha256=hashlib.sha256(data).hexdigest(), effective_dates=dates,
+               sections=[hashlib.sha256(t.encode()).hexdigest() for t in normalized])
+    key["edition"] = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+    return key
+
+
 def extract_pdf(data: bytes, url: str, title: str, category: str) -> list[RawWebRecord]:
     records = PDFRecords()
     pages = []
@@ -108,7 +146,8 @@ def extract_pdf(data: bytes, url: str, title: str, category: str) -> list[RawWeb
         for page in document:
             text = page.get_text(sort=True)
             columns = schedule_columns(page)
-            method = "columns" if columns else "text"
+            text, blocks = (text, []) if columns else reading_order(page, text)
+            method = "columns" if columns else "prose_columns" if blocks else "text"
             if not columns and (len(clean(text)) < 40 or text.count("\ufffd") > len(text) * .02):
                 draft = scan_text(page) if scans < 20 else ""
                 scans += 1
@@ -116,8 +155,10 @@ def extract_pdf(data: bytes, url: str, title: str, category: str) -> list[RawWeb
                     method, text = "ocr_review", draft
                 else:
                     method = "unreadable"
-            records.audit.append(dict(page=page.number + 1, method=method, chars=len(clean(text))))
+            records.audit.append(dict(page=page.number + 1, method=method, blocks=blocks, chars=len(clean(text))))
             pages.append((page.number + 1, columns, text))
+    if records.audit:
+        records.audit[0]["canonical"] = edition(data, [text for _, _, text in pages])
     # PDF-wide notes belong to the same source, including effective dates and taxes.
     dates = {m.group() for _, _, text in pages for m in re.finditer(
         r"effective from \d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\s+\d{4}", text, re.I)}
@@ -183,7 +224,7 @@ def download(client: httpx.Client, url: str) -> bytes:
 
 
 def requires_review(records):
-    return not records or any(page["method"] not in {"text", "columns"} or not page["records"]
+    return not records or any(page["method"] not in {"text", "columns", "prose_columns"} or not page["records"]
                               for page in getattr(records, "audit", []))
 
 

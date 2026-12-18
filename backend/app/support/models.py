@@ -11,6 +11,11 @@ class TicketStatus(str, Enum):
 
 
 class EscalationPayload(BaseModel):
+    original_question: str = ""
+    pending_requests: list[str] = Field(default_factory=list)
+    candidate_topics: list[dict] = Field(default_factory=list)
+    rejected_topic_ids: list[str] = Field(default_factory=list)
+    failure_reason: str = ""
     session_id: str
     user_query: str
     issue_summary: str

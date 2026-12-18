@@ -102,6 +102,8 @@ def board(request: Request):
 
 @router.post("/refresh", status_code=202)
 def refresh(request: Request):
+    if settings.AU_ENV != "local":
+        raise HTTPException(403, "Crawling is disabled on this server.")
     if not request.app.state.refresh.start():
         raise HTTPException(409, "An index update is already running.")
     return request.app.state.refresh.snapshot()
@@ -109,6 +111,8 @@ def refresh(request: Request):
 
 @router.put("/schedule")
 def schedule(body: Schedule, request: Request):
+    if settings.AU_ENV != "local":
+        raise HTTPException(403, "Scheduled crawling is disabled on this server.")
     request.app.state.refresh.schedule(body.enabled)
     return request.app.state.refresh.snapshot()
 

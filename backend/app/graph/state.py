@@ -29,6 +29,14 @@ class AgentState(BaseModel):
     category: Optional[str] = None
     language: str = "en"
     prior_query: Optional[str] = None
+    gap_attempts: int = 0
+    candidate_topics: list[dict] = Field(default_factory=list)
+    offered_topic_ids: list[str] = Field(default_factory=list)
+    rejected_topic_ids: list[str] = Field(default_factory=list)
+    selected_topic_id: str | None = None
+    evidence_gap: bool = False
+    failure_reason: str = ""
+    request_mode: Literal["standard", "explore", "refine", "locate"] = "standard"
     pending_requests: list[str] = Field(default_factory=list)
     memory_action: Literal["new", "continue", "revise", "pause"] = "new"
     search_query: str | None = None

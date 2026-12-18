@@ -1,0 +1,606 @@
+[
+  {
+    "id": "W001",
+    "question": "I crossed the toll plaza once and got two FASTag debits. Will AU refund the second one automatically?",
+    "url": "https://www.au.bank.in/faqs-for-au-fastag",
+    "language": "en",
+    "rewrite": "AU FASTag duplicate toll debit refund automatic reversal",
+    "targets": [
+      "06b4d69f:1"
+    ],
+    "pattern": "double deduction|chargeback",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "If there is a double deduction of toll charges, contact AU's customer service desk to report the issue.",
+        "source_number": 1,
+        "quote": "Kindly contact our customer service desk at 1800 1200 1200 to report the double deduction issue."
+      },
+      {
+        "text": "AU will review the complaint and, based on its merit, raise a chargeback for the duplicate transaction; it does not state that the second debit is refunded automatically.",
+        "source_number": 1,
+        "quote": "We shall review the complaint and based on its merit, raise a chargeback for the duplicate transaction."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1,
+        2
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "W005",
+    "question": "मैंने लॉकर की चाबी खो दी है। पहले किसे बताऊँ और ताला ठीक कराने का खर्च कौन देगा?",
+    "url": "https://www.au.bank.in/notice-board/notice-board-folder-2/citizens-charter-July-2025-english.pdf#page=8",
+    "language": "hi",
+    "rewrite": "AU Small Finance Bank lost locker key: whom to inform first and who bears the cost of replacing the locker lock",
+    "targets": [
+      "-"
+    ],
+    "pattern": "lost locker|loss of key",
+    "subqueries": [
+      "AU Small Finance Bank procedure to report lost locker key and whom to inform",
+      "AU Small Finance Bank locker key lost lock replacement charges responsibility"
+    ],
+    "found": false,
+    "eligible": false,
+    "draft": [],
+    "review": null,
+    "judge": false
+  },
+  {
+    "id": "W007",
+    "question": "I entered the wrong cheque amount in Positive Pay. Can I edit it after I submit?",
+    "url": "https://www.au.bank.in/terms-and-conditions-for-au-positive-pay",
+    "language": "en",
+    "rewrite": "AU Small Finance Bank Positive Pay edit or modify cheque amount after submission",
+    "targets": [
+      "387decde:1"
+    ],
+    "pattern": "cannot be modified|return the instrument",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "Details once submitted in AU Positive Pay cannot be modified.",
+        "source_number": 2,
+        "quote": "5. Details once submitted in AU Positive Pay cannot be modified."
+      },
+      {
+        "text": "If the information provided on AU Positive Pay does not match the cheque presented in clearing, the bank may return the instrument unpaid in the customer's interest.",
+        "source_number": 2,
+        "quote": "6. In case of mismatch in the information provided by customer on AU Positive Pay with the cheque presented in Clearing, bank may return the instrument unpaid in customer’s interest."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1,
+        2
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "W010",
+    "question": "My phone camera is broken. Can I use my laptop camera for video KYC when opening a digital savings account?",
+    "url": "https://www.au.bank.in/personal-banking/digital-banking/video-banking",
+    "language": "en",
+    "rewrite": "AU Small Finance Bank video KYC for opening digital savings account using laptop camera instead of phone camera",
+    "targets": [
+      "2815004f:0",
+      "f9bfe3fd:0"
+    ],
+    "pattern": "laptop|camera",
+    "subqueries": [],
+    "found": true,
+    "eligible": false,
+    "draft": [],
+    "review": null,
+    "judge": false
+  },
+  {
+    "id": "W014",
+    "question": "Paise receive karne ke liye kisi ne QR bheja hai aur UPI PIN maang raha hai. Kya karun?",
+    "url": "https://www.au.bank.in/blogs/upi-frauds-dos-donts",
+    "language": "hinglish",
+    "rewrite": "AU Bank UPI QR code receive money UPI PIN request safety what to do",
+    "targets": [
+      "a1a07464:1",
+      "a1a07464:3"
+    ],
+    "pattern": "qr code|for receiving money",
+    "subqueries": [
+      "AU Bank UPI money receive QR code PIN not required safety advisory"
+    ],
+    "found": false,
+    "eligible": false,
+    "draft": [
+      {
+        "text": "UPI PIN paise receive karne ke liye zaroori nahi hota.",
+        "source_number": 1,
+        "quote": "Be vigilant and always remember that UPI PIN is not required for receiving money."
+      },
+      {
+        "text": "Cashback, reward ya refund receive karne ke liye kisi SMS ya link par QR code scan na karein aur na hi UPI PIN enter karein.",
+        "source_number": 1,
+        "quote": "Never scan a QR code or enter UPI PIN on any SMS or link for receiving cashback/reward/refund etc."
+      },
+      {
+        "text": "UPI PIN ko kisi bhi haal mein kisi ke saath share na karein.",
+        "source_number": 4,
+        "quote": "The customer must not share following details with anyone under any circumstance: ➢ UPI PIN"
+      }
+    ],
+    "review": null,
+    "judge": false
+  },
+  {
+    "id": "W015",
+    "question": "I just set up AU UPI on Android. Can I send ₹6,000 to a friend in the first 24 hours?",
+    "url": "https://www.au.bank.in/personal-banking/digital-banking/payments/upi",
+    "language": "en",
+    "rewrite": "AU UPI first 24 hours transaction limit new user send money limit",
+    "targets": [
+      "3319fc15:3"
+    ],
+    "pattern": "android user|20 transactions",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "For the first 24 hours after registering on UPI, Android users are limited to INR 5,000 or 20 transactions, whichever is reached first.",
+        "source_number": 1,
+        "quote": "For the first 24 hours after registering on UPI, android users are limited to INR 5,000 or 20 transactions, whichever is reached first."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1
+      ],
+      "resolutions": []
+    },
+    "judge": false
+  },
+  {
+    "id": "W018",
+    "question": "Ek mobile number se do AU accounts linked hain. Missed call se kis account ka balance aayega?",
+    "url": "https://www.au.bank.in/blogs/au-bank-missed-call-service",
+    "language": "hinglish",
+    "rewrite": "AU Small Finance Bank missed call balance enquiry when two accounts are linked to one mobile number",
+    "targets": [
+      "7ad0a0d8:0"
+    ],
+    "pattern": "linked accounts|mini statement",
+    "subqueries": [],
+    "found": false,
+    "eligible": false,
+    "draft": [],
+    "review": null,
+    "judge": false
+  },
+  {
+    "id": "W023",
+    "question": "Can my daughter be the first applicant on an AU recurring deposit even though she’s a minor?",
+    "url": "https://www.au.bank.in/term-deposits-faq",
+    "language": "en",
+    "rewrite": "AU Small Finance Bank recurring deposit minor as first applicant eligibility",
+    "targets": [
+      "67245cb0:23"
+    ],
+    "pattern": "minor for booking",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "Yes, the first applicant can be a minor for booking an AU Recurring Deposit.",
+        "source_number": 1,
+        "quote": "Can the first applicant be a minor for booking the RD? Yes. The first applicant can be a minor for booking the RD."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "W024",
+    "question": "I need cash partway through my five-year tax-saving FD. Can I close it early?",
+    "url": "https://www.au.bank.in/term-deposits-faq",
+    "language": "en",
+    "rewrite": "AU Small Finance Bank tax-saving fixed deposit premature withdrawal or early closure before five-year lock-in",
+    "targets": [
+      "67245cb0:2"
+    ],
+    "pattern": "death of primary|locked in fixed",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "Tax Saving FD has a lock-in period of 5 years with no option of pre-mature withdrawal.",
+        "source_number": 1,
+        "quote": "Tax Saving FD has a lock-in period of 5 years with no option of pre-mature withdrawal."
+      },
+      {
+        "text": "Premature redemption is not allowed, except in case of death of primary applicant.",
+        "source_number": 6,
+        "quote": "Premature redemption not allowed, except in case of death of primary applicant."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1,
+        2
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "W027",
+    "question": "My salary date changed. Can I move my existing RD auto-debit from the 5th to the 10th?",
+    "url": "https://www.au.bank.in/term-deposits-faq",
+    "language": "en",
+    "rewrite": "AU Small Finance Bank recurring deposit auto-debit date change request from 5th to 10th",
+    "targets": [
+      "67245cb0:25"
+    ],
+    "pattern": "instalment due date",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "No, you cannot change the instalment due date (auto debit date) of an existing RD.",
+        "source_number": 1,
+        "quote": "Can I change the tenure and instalment due date (auto debit date) of my RD? No, it is not possible to change the tenure and instalment due date (auto debit date)."
+      },
+      {
+        "text": "You can open a new RD with the desired due date and tenure.",
+        "source_number": 1,
+        "quote": "You can open a new RD with the desired due date and tenure."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1,
+        2
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "C001",
+    "question": "मेरी बेटी 15 साल की है। क्या उसके लिए AU में बच्चों का बचत खाता खुल सकता है?",
+    "url": "https://www.au.bank.in/personal-banking/savings-account/kids-savings-account",
+    "language": "hi",
+    "rewrite": "AU Small Finance Bank children's savings account eligibility for a 15-year-old minor",
+    "targets": [
+      "7be21997:1",
+      "7be21997:3"
+    ],
+    "pattern": "under 18|under the age of 18",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "AU में बच्चों का बचत खाता 18 वर्ष से कम आयु के बच्चों के लिए खोला जा सकता है।",
+        "source_number": 1,
+        "quote": "Children under the age of 18 years can open a Kids Savings Account."
+      },
+      {
+        "text": "AU Kids Savings Account खोलने के लिए बच्चा भारत का निवासी होना चाहिए, उसकी आयु 18 वर्ष से कम होनी चाहिए और उसके पास आवश्यक सरकारी-जारी KYC दस्तावेज़ होने चाहिए।",
+        "source_number": 1,
+        "quote": "If your child is a resident of India, is under 18 years of age, and has the necessary government-issued KYC documents, he/she can open an AU Kids Savings Account."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1,
+        2
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "C003",
+    "question": "I have a second car now. Can I move my FASTag between the two?",
+    "url": "https://www.au.bank.in/faqs-for-au-fastag",
+    "language": "en",
+    "rewrite": "AU Bank FASTag transfer from one vehicle to another vehicle",
+    "targets": [
+      "06b4d69f:8"
+    ],
+    "pattern": "one tag|windshield",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "The AU Small Finance Bank Tag is not transferable and is unique to the vehicle, similar to the vehicle license plate.",
+        "source_number": 1,
+        "quote": "The AU Small Finance Bank Tag, is not transferable and its unique to the vehicle similar to the vehicle license plate"
+      },
+      {
+        "text": "You can use only one tag for one vehicle.",
+        "source_number": 2,
+        "quote": "You can use only one tag for one vehicle."
+      },
+      {
+        "text": "Once the tag is affixed on the windshield of the vehicle, it cannot be removed as it will get damaged and will not work for future payments.",
+        "source_number": 2,
+        "quote": "Once Tag is affixed on the windshield of the vehicle, it cannot be removed as it will get damaged and will not work for future payments."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1,
+        2,
+        3
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "C004",
+    "question": "क्या मैं अपनी जॉइंट एफडी AU 0101 नेट बैंकिंग से बंद कर सकता हूँ?",
+    "url": "https://www.au.bank.in/personal-banking/digital-banking/au-0101/au-0101-netbanking/faqs",
+    "language": "hi",
+    "rewrite": "AU Small Finance Bank joint FD AU 0101 closure through net banking",
+    "targets": [
+      "295acf8a:9"
+    ],
+    "pattern": "joint fds",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "जॉइंट एफडी को AU 0101 नेट बैंकिंग से बंद नहीं किया जा सकता; इसके लिए सभी जमा धारकों के साथ निकटतम शाखा में जाना होगा।",
+        "source_number": 1,
+        "quote": "Can I close a Joint FD via AU 0101 NetBanking? No, redemption is not possible for Joint FDs on NetBanking. Please visit the nearest branch for the same with all the deposit holders."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "C005",
+    "question": "RuPay credit card ka PIN hi AU UPI par chalega kya?",
+    "url": "https://www.au.bank.in/personal-banking/credit-cards/instapay-credit-card",
+    "language": "hinglish",
+    "rewrite": "AU UPI RuPay credit card PIN usage",
+    "targets": [
+      "a2a81419:4"
+    ],
+    "pattern": "separate upi pin",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "Nahi, AU Small Finance Bank RuPay Credit Card ke PIN se UPI transactions authenticate nahi kiye ja sakte.",
+        "source_number": 1,
+        "quote": "Can I authenticate UPI transactions using AU Small Finance Bank RuPay Credit Card Pin? No."
+      },
+      {
+        "text": "AU RuPay Credit Card se UPI App par payment transactions authenticate karne ke liye user ko alag UPI PIN set karna hoga.",
+        "source_number": 1,
+        "quote": "The user will have to set a separate UPI Pin to authenticate payment transactions using AU RuPay Credit Card via UPI App."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1,
+        2
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "C007",
+    "question": "Can I register AU 0101 Business on a phone without my registered SIM?",
+    "url": "https://www.au.bank.in/personal-banking/digital-banking/au-0101-business-app/faqs",
+    "language": "en",
+    "rewrite": "AU 0101 Business app registration without registered mobile SIM",
+    "targets": [
+      "c96e3bd2:3"
+    ],
+    "pattern": "registration will fail",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "No, you cannot register on the AU 0101 Business App on a device that does not carry the SIM card of your registered mobile number.",
+        "source_number": 1,
+        "quote": "Can I register on AU 0101 Business App on a device that does not carry the SIM card of registered mobile no.? No, the registration will fail as your registered mobile number is required to activate the application."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "C009",
+    "question": "Gold loan renewal exactly 25000 ka hai. 10 Dec 2026 ke schedule mein processing fee kitni hai?",
+    "url": "https://www.au.bank.in/content-fragmnets/pdf/service-fees/loan/SOC_Gold-Loan.pdf",
+    "language": "hinglish",
+    "rewrite": "AU Small Finance Bank gold loan renewal processing fee for a ₹25,000 gold loan as per schedule effective 10 December 2026",
+    "targets": [
+      "48fd999b:0"
+    ],
+    "pattern": "25000",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "10th Dec 2026 se effective Gold Loan schedule ke mutabik, ₹25000 tak ke loan amount par new loans aur renewals ki processing fee Nil hai.",
+        "source_number": 2,
+        "quote": "Processing Fees – New Loans/ Renewals\n                     Loan Amount Upto 25000                    Nil"
+      }
+    ],
+    "review": null,
+    "judge": false
+  },
+  {
+    "id": "C010",
+    "question": "शिक्षा ऋण में दस्तावेज़ शुल्क की अधिकतम राशि क्या है?",
+    "url": "https://www.au.bank.in/content-fragmnets/pdf/service-fees/loan/Schedule-of-Charges-education-loan-24.pdf",
+    "language": "hi",
+    "rewrite": "AU Small Finance Bank education loan maximum document charges",
+    "targets": [
+      "f74973d4:0"
+    ],
+    "pattern": "documentation charges",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "शिक्षा ऋण में दस्तावेज़ शुल्क अधिकतम ₹ 5,000 है।",
+        "source_number": 2,
+        "quote": "Documentation Charges                  Upto ₹ 5,000"
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "C011",
+    "question": "Does the AU personal loan processing fee have a minimum as well as a percentage?",
+    "url": "https://www.au.bank.in/content-fragmnets/pdf/service-fees/loan/Schedule-of-Charges-personal-loan-Schedule-of-Charges-personal-loan.pdf",
+    "language": "en",
+    "rewrite": "AU Small Finance Bank personal loan processing fee minimum amount and percentage charges",
+    "targets": [
+      "5763d23a:0"
+    ],
+    "pattern": "minimum of rs 2000",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "The AU personal loan processing fee is up to 4% of the approved loan amount, with a minimum of INR 2000.",
+        "source_number": 1,
+        "quote": "Processing fee: Up to 4% of Approved Loan Amount with minimum as INR 2000/-."
+      },
+      {
+        "text": "The minimum processing fee is relaxed for AU Royale/IVY customers.",
+        "source_number": 1,
+        "quote": "Minimum charges relaxed for AU Royale/IVY customers."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1,
+        2
+      ],
+      "resolutions": []
+    },
+    "judge": false
+  },
+  {
+    "id": "C088",
+    "question": "Does AU insure what I put in a safe deposit locker?",
+    "url": "https://www.au.bank.in/personal-banking/bank-locker",
+    "language": "en",
+    "rewrite": "AU Small Finance Bank safe deposit locker contents insurance coverage",
+    "targets": [
+      "e7ed1841:5"
+    ],
+    "pattern": "locker insurance",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "AU Small Finance Bank does not offer Bank Safe Deposit Locker insurance to customers.",
+        "source_number": 1,
+        "quote": "the bank does not offer Bank Safe Deposit Locker insurance to you."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  },
+  {
+    "id": "C135",
+    "question": "If I open an RD today, when will the next instalment be debited?",
+    "url": "https://www.au.bank.in/term-deposits-faq",
+    "language": "en",
+    "rewrite": "AU Small Finance Bank recurring deposit next instalment debit date after opening RD",
+    "targets": [
+      "67245cb0:24"
+    ],
+    "pattern": "si will be processed",
+    "subqueries": [],
+    "found": true,
+    "eligible": true,
+    "draft": [
+      {
+        "text": "If you book an RD today, the Standing Instruction will be processed from your account every month on the same date on which you booked the RD.",
+        "source_number": 1,
+        "quote": "SI will be processed from your account every month on the same date on which you have booked the RD."
+      }
+    ],
+    "review": {
+      "verdict": "supported",
+      "supported_ids": [
+        1
+      ],
+      "resolutions": []
+    },
+    "judge": true
+  }
+]

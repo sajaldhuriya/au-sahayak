@@ -73,3 +73,50 @@ def select_evidence(query, parents, threshold):
         if len(shared) >= 2 or any(len(t) >= 4 for t in tokens & heading):
             return [p]
     return []
+
+
+def source_type(url):
+    path = urlsplit(url).path.lower()
+    if re.search(r"/blogs?/", path):
+        return "blog"
+    if path.endswith(".pdf"):
+        return "schedule" if re.search(r"service-fees/|schedule.of.charges|/soc[-_]", path) else "pdf"
+    return "web"
+
+
+def schedule_urls(query, urls):
+    words = set(_words(query))
+    if not words.intersection("fee fees charge charges rate rates limit limits".split()):
+        return []
+    ignore = set("pdf schedule of charges for soc au bank and fees service".split())
+    found = []
+    for url in urls:
+        if source_type(url) != "schedule":
+            continue
+        label = {w for w in _words(urlsplit(url).path.split("/")[-1]) if not w.isdigit()} - ignore
+        if len(label) >= 2 and label <= words:
+            found.append((-len(label), url))
+    return [url for _, url in sorted(found)[:2]]
+
+
+def disputed_rates(sources, question):
+    """Require explicit resolution of competing percentages for the same fee label."""
+    labels = terms(question) - set("loan fee fees charge charges rate rates amount minimum maximum".split())
+    products = set(re.findall(r"\b([a-z]+)\s+loans?\b",question.lower()))
+    values = {}
+    for i, (item, body) in enumerate(sources, 1):
+        title = getattr(item, "title", "")
+        if source_type(item.url) == "schedule" and not schedule_urls(question, [item.url]):
+            continue
+        if products and title and source_type(item.url) == "web":
+            # Exclude clearly different product headings, retaining generic pages.
+            named = set(re.findall(r"\b([a-z]+)\s+loans?\b",title.lower()))
+            if named and products.isdisjoint(named) and not products.intersection(terms(title)):
+                continue
+        for line in body.splitlines():
+            if labels & terms(line) and re.search(r"\b(?:fees?|charges?|rates?)\b", line, re.I):
+                for value in re.findall(r"\b\d+(?:\.\d+)?\s*%", line):
+                    values.setdefault(i, set()).add(value.replace(" ", ""))
+    return {(i, j) for i in values for j in values
+            if source_type(sources[i-1][0].url) == "schedule"
+            and source_type(sources[j-1][0].url) == "web" and values[i].isdisjoint(values[j])}

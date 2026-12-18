@@ -615,7 +615,8 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
     # The latest assistant entry carries a bounded list of approved user requests.
     # Pull it out before topic filtering and never forward arbitrary history metadata.
     pending = []
-    if history and not reserved.support_choice:
+    gap = history[-1].get("gap_context", {}) if history else {}
+    if history and (gap or not reserved.support_choice):
         saved_requests = history[-1].get("pending_requests", [])
         if isinstance(saved_requests, list):
             for request in saved_requests[-4:]:
@@ -632,6 +633,7 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
             if not (checked.blocked or checked.pii_redacted or checked.incident):
                 resume_search = checked.sanitized_query
     for entry in history:
+        entry.pop("gap_context", None)
         entry.pop("support_search", None)
         entry.pop("pending_requests", None)
     notes = [sanitize_pii(note)[0] for note in json.loads(session["diagnostic_notes"])]
@@ -759,7 +761,7 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
                     label = (item.get("title") or "")[:100] + " " + (item.get("excerpt") or "")[:200]
                     hints[item["sourceUrl"]] = sanitize_pii(label)[0]
         workflow_input = AgentState(
-            discovery_hints=hints, pending_requests=pending,
+            discovery_hints=hints, pending_requests=pending, **(gap if pending else {}),
             session_id=session["id"], user_query=query, current_url=url if product_context else None, category=category,
             language=language, prior_query=previous if use_context else None,
             product_context=product_context, page_key=page_key,
@@ -860,7 +862,7 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
         notes = [] if cluster else final.diagnostic_notes
     if cluster or final.conversation_kind in {"resolved", "goodbye"} or guard.incident:
         history, notes, diagnostic_turns = [], [], 0
-    elif not ran_workflow or not reserved.support_choice:
+    elif not ran_workflow or not reserved.support_choice or (gap and reserved.support_choice == "continue"):
         history.extend([
             {"role": "user", "content": approved_question},
             {"role": "assistant", "content": final.answer},
@@ -879,6 +881,11 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
                     outstanding = [outstanding[0], *outstanding[-3:]]
         if outstanding:
             history[-1]["pending_requests"] = outstanding
+            if final.failure_reason:
+                history[-1]["gap_context"] = final.model_dump(include={
+                    "gap_attempts", "candidate_topics", "offered_topic_ids",
+                    "rejected_topic_ids", "failure_reason",
+                })
         if pending or outstanding:
             event("memory.session", "pending" if outstanding else "cleared", count=len(outstanding))
     # Retain only a coarse incident or refusal category outside regular history.

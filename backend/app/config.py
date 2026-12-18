@@ -157,6 +157,8 @@ class Settings(BaseSettings):
 
     # Hybrid Retrieval & Reranking
     RRF_PREFETCH_LIMIT: int = 20
+    WEB_FALLBACK_ENABLED: bool = False
+    DUAL_SEARCH: bool = False
     RRF_TOP_K: int = 12
     PAGE_BOOST_MULTIPLIER: float = 1.35
     ENABLE_RERANKER: bool = True

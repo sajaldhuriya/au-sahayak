@@ -41,6 +41,7 @@ class AUSahayakWorkflow:
             ("conversation", self.nodes.conversation_node, AnswerUpdate),
             ("use_cached_answer", self.nodes.cached_answer_node, AnswerUpdate),
             ("retrieve_and_sanitize", self.nodes.retrieve_and_sanitize_node, RetrievalUpdate),
+            ("no_evidence_triage", self.nodes.no_evidence_triage_node, AnswerUpdate),
             ("grounded_answer", self.nodes.grounded_answer_node, AnswerUpdate),
             ("diagnostic_question", self.nodes.diagnostic_question_node, AnswerUpdate),
             ("escalate_ticket", self.nodes.escalate_ticket_node, EscalationUpdate),
@@ -72,7 +73,12 @@ class AUSahayakWorkflow:
                 "ask_diagnostic": "diagnostic_question",
             },
         )
-        builder.add_edge("grounded_answer", END)
+        builder.add_conditional_edges(
+            "grounded_answer",
+            lambda state: "gap" if state.evidence_gap and not state.answer else "done",
+            {"gap": "no_evidence_triage", "done": END},
+        )
+        builder.add_edge("no_evidence_triage", END)
         builder.add_edge("urgent_assistance", END)
         builder.add_edge("conversation", END)
         builder.add_edge("use_cached_answer", END)

@@ -7,7 +7,7 @@ class TraceStep(BaseModel):
     stage: Literal[
         "request_policy", "cache", "input_guard", "classify_turn", "conversation",
         "hybrid_search", "rerank", "hydrate", "web_cache", "web_search", "retrieve_and_sanitize",
-        "grounded_answer", "diagnostic_question", "escalate_ticket", "catalog_overview", "reviewed_fees",
+        "no_evidence_triage", "grounded_answer", "diagnostic_question", "escalate_ticket", "catalog_overview", "reviewed_fees",
         "use_cached_answer", "urgent_assistance",
     ]
     elapsedMs: float = Field(ge=0)

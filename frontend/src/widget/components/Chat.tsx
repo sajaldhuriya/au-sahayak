@@ -23,7 +23,7 @@ const stageLabels: Record<string, string> = {
   classify_turn: 'Intent routing', conversation: 'Conversation reply', hybrid_search: 'Hybrid Qdrant search',
   rerank: 'Cross-encoder reranking', hydrate: 'SQLite source hydration', web_cache: 'Verified web cache', web_search: 'Web fallback',
   retrieve_and_sanitize: 'Retrieval and sanitization', grounded_answer: 'Grounded answer',
-  diagnostic_question: 'Diagnostic question', escalate_ticket: 'Ticket clustering',
+  no_evidence_triage: 'Evidence follow-up', diagnostic_question: 'Diagnostic question', escalate_ticket: 'Ticket clustering',
 };
 
 const outcomeLabels: Record<string, string> = {

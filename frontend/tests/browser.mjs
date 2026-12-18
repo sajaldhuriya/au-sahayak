@@ -81,6 +81,9 @@ try {
     await page.screenshot({path: destination + '/desktop-answer-trace.png', animations: 'disabled'});
 
     const sources = panel(page).locator('.sources').first();
+    const bubble = sources.locator('..');
+    assert.equal(await bubble.locator(':scope > div > blockquote').count(), 0);
+    assert.equal(await bubble.locator(':scope > div > a').filter({hasText:/Official AU source/}).count(), 0);
     if (!await sources.evaluate(el => el.open)) await sources.locator('summary').click();
     const firstCitation = sources.locator('.citation').first();
     await firstCitation.click();
