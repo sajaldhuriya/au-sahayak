@@ -25,10 +25,27 @@ function description(error: unknown): string {
   return 'The assistant could not complete this request.';
 }
 
+export function detectLanguage(text: string, last: Language): Language {
+  if (/[\u0904-\u0939\u0958-\u0961]/u.test(text)) return /[a-z]/i.test(text) ? 'hinglish' : 'hi';
+  if (/\b(mujhe|mera|meri|kaise|kya|chahiye|hai|hain|batao|bataiye|karna|khata|kitna|kitni|nahi|kahan|kaunsa|khulwana|kholna|aur|liye|ka|ki|ke|mein)\b/i.test(text)) return 'hinglish';
+  return /[a-z]/i.test(text) ? 'en' : last;
+}
+
+export function speechLanguage(label: string | undefined, text: string): Language | undefined {
+  switch (label?.toLowerCase()) {
+    case 'hindi': case 'hi': return 'hi';
+    case 'hinglish': case 'mixed': return 'hinglish';
+    // The recognizer labels all Latin-script transcripts English, including Roman Hindi.
+    case 'english': case 'en': return detectLanguage(text, 'en');
+    default: return undefined;
+  }
+}
+
 export function useChatSession(pageKey: string, open: boolean) {
   const session = useRef<Session | null>(null);
   const busy = useRef(false);
   const initialized = useRef(false);
+  const [automatic, setAutomatic] = useState(() => sessionStorage.getItem('au-auto-language') === 'on');
   const [language, setLanguage] = useState<Language>('hinglish');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [pending, setPending] = useState<string>();
@@ -149,7 +166,7 @@ export function useChatSession(pageKey: string, open: boolean) {
     restore();
   }, [open]);
 
-  function send(message: string | TurnInput, key = crypto.randomUUID(), previousId?: string) {
+  function send(message: string | TurnInput, key = crypto.randomUUID(), previousId?: string, spoken?: Language) {
     const input = typeof message === 'string' ? {type: 'text' as const, text: message} : message;
     const previous = previousId ?? (input.type === 'text' && followUp.test(input.text)
       ? turns.findLast(turn => turn.status === 'complete' &&
@@ -158,15 +175,21 @@ export function useChatSession(pageKey: string, open: boolean) {
       : undefined);
     void perform(async () => {
       timing.current = open && !document.hidden ? {start: performance.now()} : undefined;
-      const current = await attach(language);
+      const selected = automatic && input.type === 'text'
+        ? spoken ?? detectLanguage(input.text, language) : language;
+      const current = await attach(selected);
+      if (automatic) setLanguage(selected);
       const turn = await submitTurn(current, pageKey, input, key, updateTurn, previous, progress);
       if (turn.status === 'failed' && turn.failureCode !== 'cancelled') {
         setIssue({text: 'This turn failed. You can send the question again from the composer.'});
       }
-    }, () => send(input, key, previous));
+    }, () => send(input, key, previous, spoken));
   }
 
-  function changeLanguage(next: Language) {
+  function changeLanguage(next: Language | 'auto') {
+    setAutomatic(next === 'auto');
+    sessionStorage.setItem('au-auto-language', next === 'auto' ? 'on' : 'off');
+    if (next === 'auto') return;
     const prior = language;
     setLanguage(next);
     void perform(async () => {
@@ -183,6 +206,6 @@ export function useChatSession(pageKey: string, open: boolean) {
     }, clear);
   }
 
-  return {language, turns, pending, issue, send, changeLanguage, clear, preview, stopping, stop,
+  return {automatic, language, turns, pending, issue, send, changeLanguage, clear, preview, stopping, stop,
     canStop: !!activeTurn.current && pending !== 'committing' && pending !== 'verified'};
 }

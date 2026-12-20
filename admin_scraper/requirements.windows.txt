@@ -1,0 +1,10 @@
+# Windows x64, CPython 3.13. Full installed set from the V3 handoff.
+beautifulsoup4==4.15.0
+Deprecated==3.0.1
+markdownify==1.2.4
+mss==10.2.0
+nodriver==0.50.99
+soupsieve==4.1.5
+typing_extensions==4.16.0
+websockets==17.4
+wrapt==2.5.2

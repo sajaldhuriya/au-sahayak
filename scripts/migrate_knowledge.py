@@ -1,4 +1,4 @@
-"""Rehearse V2 migration into isolated PostgreSQL, then prove the dump restores."""
+"""Rehearse V3 migration into isolated PostgreSQL, then prove the dump restores."""
 import csv
 import hashlib
 import io
@@ -142,7 +142,7 @@ def links(client, report, tables):
 
 
 def main():
-    directory = Path(os.environ["LOCALAPPDATA"]) / "AU-Sahayak/backups/v2"
+    directory = Path(os.environ["LOCALAPPDATA"]) / "AU-Sahayak/backups/v3"
     reports = list(directory.glob(COLLECTION + "-*.verified.json"))
     report_path = Path(sys.argv[1]) if len(sys.argv) == 2 else max(reports, key=lambda p: p.stat().st_mtime)
     report = json.loads(report_path.read_text(encoding="utf8"))
@@ -169,14 +169,14 @@ def main():
         dump, restored = migrate(pg_id, rows)
     finally:
         docker("stop", pg_id)
-    image = docker("inspect", "--format", "{{.Image}}", "au-sahayak-qdrant-v2")
+    image = docker("inspect", "--format", "{{.Image}}", "au-sahayak-qdrant-v3")
     if image != report["image"]:
         raise RuntimeError("Use the same Qdrant image as Step 14")
     cid = docker("run", "-d", "--rm", "--pull=never", "-p", "127.0.0.1::6333",
                  "-v", "/qdrant/storage", "-e", "QDRANT__TELEMETRY_DISABLED=true", image)
     try:
         addr = docker("port", cid, "6333/tcp")
-        if not addr.startswith("127.0.0.1:") or addr.endswith(":6337"):
+        if not addr.startswith("127.0.0.1:") or addr.endswith(":6339"):
             raise RuntimeError("Invalid temporary Qdrant endpoint")
         with httpx.Client(base_url="http://" + addr, timeout=300, trust_env=False) as client:
             restore_empty(client, archive, report["snapshot_sha256"])

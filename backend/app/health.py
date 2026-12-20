@@ -1,4 +1,4 @@
-"""Read-only dependency checks for the single V2 worker. Never call a model."""
+"""Read-only dependency checks. Never call a model."""
 from contextlib import closing
 import logging
 import sqlite3
@@ -130,8 +130,12 @@ class Monitor:
                 alerts.append(role + "_" + state)
             if route == "local" and state in {"eligible", "awaiting_trial", "trial"}:
                 route = role
-        if route == "local":
+        preview = (settings.AU_ENV=="local" and settings.AU_LOCAL_EXCERPTS
+                   and nodes.llm is None and not nodes._backup)
+        if route == "local" and not preview:
             critical = True
+        if preview:
+            alerts=[a for a in alerts if a not in {"primary_unconfigured","fallback_unconfigured"}]
         status = "unavailable" if critical else "degraded" if alerts else "ok"
         return dict(status=status, checks=checks, age_seconds=age, alerts=alerts,
-                    providers=providers, llm_route=route)
+                    providers=providers, llm_route=route, read_only_preview=preview)

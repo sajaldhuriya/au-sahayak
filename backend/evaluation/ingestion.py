@@ -18,7 +18,7 @@ from metrics import anchors, contains, normalize, scores, nearby_terms, vector_e
 ROOT = Path(__file__).resolve().parents[2]
 INDEX = ROOT / "data/indexes/v2_cpu"
 RAW = INDEX / "raw"
-COLLECTION = "au_bank_rag_v2"
+COLLECTION = "au_bank_rag_v3"
 
 
 def read_db(name, sql):
@@ -52,7 +52,7 @@ def metadata_errors(pid, payload, rid, index, parents, state):
 
 
 def index_chunks(state, parents):
-    endpoint = "http://127.0.0.1:6337/collections/" + COLLECTION
+    endpoint = "http://127.0.0.1:6339/collections/" + COLLECTION
     expected = {pid: (rid, i) for rid, rec in state.items() for i, pid in enumerate(rec["ids"])}
     if len(expected) != sum(len(rec["ids"]) for rec in state.values()):
         raise ValueError("Duplicate point IDs in ingestion state")

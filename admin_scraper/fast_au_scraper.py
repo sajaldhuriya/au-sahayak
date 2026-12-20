@@ -126,6 +126,9 @@ def trace_drop(row):
 
 
 def is_rag_relevant_url(url: str) -> bool:
+    if re.fullmatch(r"https://www\.au\.bank\.in/blogs/[a-z0-9-]+/?", url):
+        return bool(reviewed_blog(url)) or bool(re.search(r"-(?:banking|bank|account|insurance|kyc|deposits?|loan|cards?|fraud|frauds|scam|upi|payments?|atm|credit|debit|imps|neft|rtgs|emi|fastag|locker|fd|rd|mpin)-",
+                              "-" + url.split("/blogs/")[1].strip("/") + "-"))
     if url.lower().endswith((".pdf", ".jpg", ".jpeg", ".png", ".mp3", ".mp4", ".zip")):
         return False
     if detect_language(url) not in ALLOWED_LANGUAGES:
@@ -174,21 +177,27 @@ async def wait_for_cloudflare(tab, timeout: int = 20) -> bool:
 async def prepare_page_fast(tab):
     try:
         await tab.evaluate("""
-            async () => {
+            (async () => {
                 for (let i = 0; i < 15; i++) {
-                    if (document.querySelector('main h1, main h2, table')) break;
+                    if (document.querySelector('main h1, main h2, .blog-post-container .content-section, table')) break;
                     await new Promise(r => setTimeout(r, 200));
                 }
                 window.scrollTo(0, document.body.scrollHeight);
                 await new Promise(r => setTimeout(r, 250));
                 window.scrollTo(0, 0);
 
-                document.querySelectorAll('[aria-expanded="false"], .accordion-button.collapsed').forEach(el => {
+                document.querySelectorAll('main .faq-item button.toggle, main button.accordion-button.collapsed').forEach(el => {
+                    if (el.closest('form') || el.getAttribute('aria-expanded') === 'true') return;
+                    if (el.closest('.faq-item')?.querySelector('.faq-answer')?.textContent.trim()) return;
                     try { el.click(); } catch (e) {}
                 });
-                await new Promise(r => setTimeout(r, 300));
-            }
-        """)
+                for (let i=0; i<10; i++) {
+                    await new Promise(r => setTimeout(r, 200));
+                    if (![...document.querySelectorAll('main .faq-item')].some(e =>
+                        !e.querySelector('.faq-answer')?.textContent.trim())) break;
+                }
+            })()
+        """, await_promise=True)
     except Exception:
         pass
 
@@ -378,6 +387,15 @@ def find_nearest_heading(element) -> str:
     return ""
 
 
+def coverage_ok(old, new):
+    """A partial render must not overwrite a complete snapshot."""
+    def size(rows):
+        return sum(len(r["content_markdown"]) for r in rows)
+    def faqs(rows):
+        return sum("#faq-" in r.get("record_id", "") for r in rows)
+    return bool(new) and size(new) >= size(old) * .55 and faqs(new) >= faqs(old) * .8
+
+
 def clean_and_extract(html: str, url: str, lastmod: str) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
 
@@ -405,6 +423,10 @@ def clean_and_extract(html: str, url: str, lastmod: str) -> list[dict]:
 
     title = soup.title.string.strip() if soup.title and soup.title.string else ""
     main_content = soup.find("main") or soup.body or soup
+    # Only reviewed, hash-matched blogs reach this point. Legacy layouts use main.
+    article = soup.select_one(".blog-post-container, article") if blog else None
+    if article:
+        main_content = article
 
     documents = []
     seen_docs = set()
@@ -439,6 +461,44 @@ def clean_and_extract(html: str, url: str, lastmod: str) -> list[dict]:
         used_record_ids[base_id] = count + 1
         return base_id if count == 0 else f"{base_id}-{count + 1}"
 
+    def add_block(kind, label, body):
+        content = f"Page: {title} | Section: {label}\n\n{body}"
+        slug = hashlib.sha256(label.casefold().encode()).hexdigest()[:16]
+        records.append(dict(record_id=make_unique_id(f"{url}#{kind}-{slug}"), url=url,
+                            language=lang, category=category, sub_topic=label, title=title,
+                            content_markdown=content, documents=documents, lastmod=lastmod,
+                            content_hash=hashlib.sha256(content.encode()).hexdigest(), last_scraped_at=now_iso))
+
+    if article:
+        header = main_content.select_one(".blog-header, time")
+        date = re.search(r"\b[A-Za-z]{3,9} \d{1,2}, \d{4}\b", header.get_text(" ", strip=True) if header else "")
+        if date:
+            title += " (Article published " + date[0] + ")"
+        for tag in main_content.select(".rating-section, .table-of-contents-container, .related-posts"):
+            tag.decompose()
+        for section in main_content.select(".content-section") or [main_content]:
+            h = section.find(["h2", "h3"])
+            label = (h.get_text(" ", strip=True) if h else "") or title
+            body = clean_markdown_text(md(str(section), strip=["a", "img"]).strip())
+            if body:
+                add_block("article", label, body)
+        for record in records:
+            record.update(source_type="blog", review=review)
+        return records if sum(len(r["content_markdown"]) for r in records) >= 180 else []
+
+    for item in main_content.select(".faq-item"):
+        question = item.select_one(".faq-question")
+        answer = item.select_one(".faq-answer, .faq-answer-container")
+        if not question or not answer or not answer.get_text(strip=True):
+            return []
+        label = question.get_text(" ", strip=True)
+        body = clean_markdown_text(md(str(answer), strip=["a", "img"]).strip())
+        if not label or not body:
+            return []
+        add_block("faq", label, f"### {label}\n\n{body}")
+        item.decompose()
+    faq_count = len(records)
+    heading_tags = main_content.find_all(split_tag)
     if len(heading_tags) >= 2:
         for h_tag in heading_tags:
             section_title = re.sub(r"\s+", " ", h_tag.get_text(" ", strip=True))
@@ -476,10 +536,10 @@ def clean_and_extract(html: str, url: str, lastmod: str) -> list[dict]:
                 "last_scraped_at": now_iso,
             })
 
-    if not records:
+    if len(records) == faq_count:
         content_markdown = clean_markdown_text(md(str(main_content), strip=["a", "img"]).strip())
         if len(content_markdown) < 100:
-            return []
+            return records
         enriched_md = f"Page: {title}\n\n{content_markdown}"
         records.append({
             "record_id": url,
@@ -557,6 +617,9 @@ async def scrape_worker(
             if pdf_only:
                 return url, None
             records = clean_and_extract(html, url, lastmod)
+            if not records and "faq-item" in html:
+                await prepare_page_fast(tab)
+                records = clean_and_extract(await tab.get_content(), url, lastmod)
             print(f"[{idx}/{total}] OK ({len(records)} chunks): {url}")
             return url, records
         except Exception as e:
@@ -634,6 +697,24 @@ async def run_scrape_cycle(force_refresh: bool = False, pdf_sweep: bool = False,
             raise RuntimeError("No pages verified. Check pdf_sweep.json")
         return
     if sitemap_entries:
+        hub = None
+        try:
+            if browser is None:
+                browser = await uc.start(headless=not INTERACTIVE)
+            hub = await browser.get(BASE_URL + "/blogs", new_tab=True)
+            if await wait_for_cloudflare(hub) and official(await hub.evaluate("location.href")):
+                for link in BeautifulSoup(await hub.get_content(), "html.parser").select('a[href*="/blogs/"]'):
+                    article = normalize_url(urljoin(BASE_URL, link["href"]))
+                    if "/blogs/" in article and is_rag_relevant_url(article):
+                        sitemap_entries.setdefault(article, "")
+        except Exception as exc:
+            crawl_event(issue=dict(url=BASE_URL + "/blogs", reason=type(exc).__name__))
+        finally:
+            if hub:
+                await hub.close()
+        for url in existing_by_url:
+            if "/blogs/" in url and is_rag_relevant_url(url):
+                sitemap_entries.setdefault(url, "")
         # The live web catalogue may be reading this file during a refresh.
         temporary = LOCAL_SITEMAP_FALLBACK + ".tmp"
         with open(temporary, "w", encoding="utf-8") as f:
@@ -671,7 +752,8 @@ async def run_scrape_cycle(force_refresh: bool = False, pdf_sweep: bool = False,
                 urls_to_scrape.append((url, sitemap_lastmod))
                 continue
             saved_lastmod = (cached_recs[0].get("lastmod") or "").strip()
-            if sitemap_lastmod != saved_lastmod or (MANAGED and not sitemap_lastmod):
+            if (sitemap_lastmod != saved_lastmod or (MANAGED and not sitemap_lastmod)
+                    or sum(len(r["content_markdown"]) for r in cached_recs) < 900):
                 urls_to_scrape.append((url, sitemap_lastmod))
 
     if MAX_PAGES:
@@ -728,11 +810,15 @@ async def run_scrape_cycle(force_refresh: bool = False, pdf_sweep: bool = False,
             if recs is None:
                 failures += 1
                 # A blocked or failed fetch provides no evidence that a page was removed.
+                for record in existing_by_url.get(url, []):
+                    record["lastmod"] = "retry"
                 continue
             if not recs or any("performing security verification" in rec["content_markdown"].casefold()
                                for rec in recs):
                 crawl_event(issue=dict(url=url, reason="No usable text or verification page returned"))
                 failures += 1
+                for record in existing_by_url.get(url, []):
+                    record["lastmod"] = "retry"
                 continue
             valid = []
             for rec in recs:
@@ -744,11 +830,13 @@ async def run_scrape_cycle(force_refresh: bool = False, pdf_sweep: bool = False,
                 seen_hashes[h] = url
                 valid.append(rec)
 
-            if valid:
+            if coverage_ok(existing_by_url.get(url, []), valid):
                 existing_by_url[url] = valid
-            elif not MANAGED and url in existing_by_url:
-                # Page modified into empty/excluded content -> remove stale entry
-                del existing_by_url[url]
+            else:
+                failures += 1
+                crawl_event(issue=dict(url=url, reason="Incomplete coverage, retained previous snapshot"))
+                for record in existing_by_url.get(url, []):
+                    record["lastmod"] = "retry"
 
         save_records(OUTPUT_FILE, existing_by_url)
         catalog.save()

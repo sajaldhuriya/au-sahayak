@@ -233,7 +233,7 @@ _ADDRESS = re.compile(r"\b(?:pin\s*code|postal code|zip code|address|floor|road|
 _QUANTITY_SUFFIX = re.compile(
     r"^\s*(?:%|[.,]\d|₹|[$£€]|(?:percent(?:age)?|per\s+cent|प्रतिशत|inr|usd|eur|gbp|rs|"
     r"rupees?|रुपये|रुपए|lakhs?|lacs?|crores?|thousand|लाख|करोड़|per|each|times?|"
-    r"days?|months?|years?|transactions?|withdrawals?|visits?|units?|bps|basis points?)\b)", re.I,
+    r"minutes?|hours?|days?|weeks?|months?|years?|transactions?|withdrawals?|visits?|units?|bps|basis points?)\b)", re.I,
 )
 _QUANTITY_PREFIX = re.compile(
     r"(?:[₹$£€]|\b(?:inr|usd|eur|gbp|rs\.?|fee|charge|limit|balance|rate|amount|total|"
@@ -341,6 +341,30 @@ def numeric_failure(text: str, evidence: str, question: str = "", *,
     source_bounds = list(bounds(passage))
     if any(bound not in source_bounds for bound in bounds(body)):
         return mismatch("amount", "threshold_conflict")
+    # Numeric durations must match as a pair. A source mentioning 24 days
+    # and 6 hours cannot support "24 hours" by word overlap.
+    def durations(value):
+        units={"mins":"minute","min":"minute","hr":"hour","hrs":"hour","घंटे":"hour",
+               "घंटों":"hour","दिन":"day","सप्ताह":"week","महीने":"month","साल":"year","वर्ष":"year"}
+        for m in re.finditer(r"(?<![\d.,])(\d+(?:\.\d+)?)\s*[- ]?\s*(minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|घंटे|घंटों|दिन|सप्ताह|महीने|साल|वर्ष)(?![\w\u0900-\u0963])",value.casefold()):
+            yield Decimal(m[1]),units.get(m[2],m[2].rstrip("s"))
+    if set(durations(body))-set(durations(passage)):
+        return mismatch("amount","duration_conflict")
+    # Enforce explicit lower/upper bounds when both claim and source express one.
+    def limits(value):
+        lead = r"(?:\b(?:less than|below|under|up to|at most|not more than|more than|above|over|at least|not less than)\b|<=|>=|<|>)"
+        names = {"less than":"<","below":"<","under":"<","up to":"<=","at most":"<=",
+                 "not more than":"<=","more than":">","above":">","over":">",
+                 "at least":">=","not less than":">="}
+        for m in re.finditer(lead,value.casefold().replace("≤","<=").replace("≥",">=")):
+            item=AMOUNT.match(value[m.end():].lstrip())
+            if item:
+                yield names.get(m[0],m[0]),*next(amounts(item[0]))
+    source_limits=list(limits(passage))
+    for op,value,units in limits(body):
+        matches={bound for bound,number,source_units in source_limits if number==value and units<=source_units}
+        if matches and op not in matches:
+            return mismatch("amount","threshold_conflict")
     equations = re.findall(r"(?<![<>])=", body)
     if equations:
         derived = list(derived_amounts(body, passage, question))
@@ -412,6 +436,18 @@ def _identifier_context(source, quote, boundary, text):
         context = heading + "\n" + row
         if ids == needed and not row_ids and len(context) <= 1200:
             return context, ids
+    # Scraped FAQs sometimes flatten a question and its answer onto one line.
+    # Require a unique full question, followed by the quoted answer on that
+    # very line. Never inherit any figure or a conflicting identifier.
+    for line in lines:
+        question,separator,answer=line.partition("?")
+        if (not separator or not re.match(r"^#{1,6}\s+",question) or len(question)>280
+                or len(line)>1200 or "?" in answer or "###" in answer
+                or not re.search(boundary,compact(answer))):
+            continue
+        ids={k for k in _structured(question)[0] if k[0]=="identifier"}
+        if ids==needed and not any(k=="identifier" for k,_ in _structured(answer)[0]):
+            return line,ids
     return None, frozenset()
 
 

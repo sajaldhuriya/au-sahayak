@@ -299,7 +299,14 @@
   background: #fff1e4;
   color: #a03b0f;
 }
+.ab-latency-note {
+  font-size: 13px;
+  line-height: 1.5;
+  color: #61566e;
+  margin: 16px 0 0;
+}
 .ab-quality .ab-line {
+  flex-wrap: wrap;
   margin-top: 16px;
 }
 .ab-quality b {

@@ -46,6 +46,8 @@ class DeltaDetector:
         canonical = json.dumps(
             {
                 **({"cleaned_sha256": revision} if revision else {}),
+                **({"chunking": ["sections-1", settings.CHILD_CHUNK_SIZE, settings.CHILD_CHUNK_OVERLAP]}
+                   if settings.AU_SECTION_CHUNKING else {}),
                 "url": rec.url.strip(),
                 "category": rec.category.strip(),
                 "sub_topic": rec.sub_topic.strip(),

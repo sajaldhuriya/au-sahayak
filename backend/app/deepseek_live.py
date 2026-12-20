@@ -49,6 +49,7 @@ class _Pool:
     def __init__(self):
         start = perf_counter()
         self.client = httpx.Client(
+            trust_env=False,
             # Negotiate multiplexing when available. Share the same pool across
             # schema bindings and retain idle sockets through normal reading pauses.
             http2=find_spec("h2") is not None,
@@ -65,7 +66,8 @@ class _Pool:
         # Never replay a submitted prompt after a read, write or protocol failure.
         from app.observability import checkpoint
         with ExitStack() as stack:
-            for attempt, seconds in enumerate((1.5, 6.0)):
+            from app.config import settings
+            for attempt, seconds in enumerate((6.0,) if settings.AU_SINGLE_PASS else (1.5, 6.0)):
                 checkpoint()
                 payload = options["json"]
                 inputs = len(json.dumps(payload["messages"], ensure_ascii=False).encode()) + 128
@@ -77,7 +79,7 @@ class _Pool:
                     break
                 except httpx.ConnectTimeout:
                     provider_budget.record_usage(0, 0, 0)
-                    if attempt:
+                    if attempt or settings.AU_SINGLE_PASS:
                         raise
                     event("deepseek.connect", "timeout", retry_count=1)
             yield response

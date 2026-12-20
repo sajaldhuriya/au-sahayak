@@ -73,7 +73,7 @@ def test_low_score_selection_and_retry(flow, monkeypatch):
     parent = HydratedParent(parent_id="parent", record_id="r", url=PAGE, base_url=PAGE, category="loan",
                             sub_topic="documents", title=TOPIC["title"], full_text="Documents " * 80,
                             matched_child_text="Documents", score=-1)
-    nodes.retriever.retrieve.return_value = NS(results=[parent], timings=None)
+    nodes.retriever.retrieve.return_value = NS(query=None, results=[parent], timings=None)
     nodes._call.side_effect = [router(), dict(action="clarify_from_found", offered_topic_ids=["parent", "invented"],
                                            is_general_concept_only=False, reply_text="Unsafe fee 40%"),
                                router(selected_topic_id="parent", memory_action="continue")]
@@ -226,7 +226,7 @@ def test_ticket_help_preserves_request(query, flow):
 
 def test_standalone_product_not_expanded(flow):
     n = flow.nodes
-    n.retriever.retrieve.return_value = NS(results=[], timings=None)
+    n.retriever.retrieve.return_value = NS(query=None, results=[], timings=None)
     n._call.return_value = router(search_query="AU education loan eligibility charges repayment",
                                   subqueries=["charges and fees", "loan eligibility"])
     result = flow.invoke(turn("Education Loan"))
@@ -241,7 +241,7 @@ def test_topic_selection_replaces_old_task(flow):
     parent = HydratedParent(parent_id="parent", record_id="r", url=PAGE, base_url=PAGE,
                             category="loan", sub_topic="documents", title=TOPIC["title"],
                             full_text=sentence, matched_child_text=sentence, score=7)
-    n.retriever.retrieve.return_value = NS(results=[parent], timings=None)
+    n.retriever.retrieve.return_value = NS(query=None, results=[parent], timings=None)
     n._call.side_effect = [
         dict(claims=[dict(text=sentence, quote=sentence, source_number=1)], unresolved_conflict=False),
         dict(verdict="supported", supported_ids=[1], resolutions=[])]
@@ -275,3 +275,31 @@ def test_no_product_loop(flow):
                                           needs_scope=True, search_query=None, memory_action="continue")
     result = flow.invoke(turn("I don't know which product", pending_requests=["I want to save"]))
     assert "When" in result.answer and not result.offer_support_choice
+
+
+def test_local_web_recovery_only_on_gap(flow, monkeypatch):
+    monkeypatch.setattr(settings, "WEB_FALLBACK_ENABLED", True)
+    monkeypatch.setattr(settings, "AU_SINGLE_PASS", False)
+    nodes = flow.nodes
+    state = turn("Which documents are required?", search_query="loan documents")
+    nodes._generate = Mock(return_value="none")
+    nodes.web_fallback.search.return_value = []
+    nodes.draft_grounded = Mock(return_value={"answer": "verified"})
+    assert nodes.answer_with_evidence(state, [])["answer"] == "verified"
+    nodes.web_fallback.search.assert_not_called()
+
+    def gap(state, local, *, gaps, recovery):
+        gaps.append("no_sources")
+
+    nodes.draft_grounded.side_effect = gap
+    nodes.answer_with_evidence(state, [])
+    nodes.web_fallback.search.assert_called_once_with("loan documents")
+
+    def outage(state, local, *, gaps, recovery):
+        recovery.last_failure = "provider_unavailable"
+        gaps.append("missing_evidence")
+
+    nodes.web_fallback.search.reset_mock()
+    nodes.draft_grounded.side_effect = outage
+    nodes.answer_with_evidence(state, [])
+    nodes.web_fallback.search.assert_not_called()

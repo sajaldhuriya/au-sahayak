@@ -80,6 +80,8 @@ class Event(BaseModel):
 
 
 class TurnTrace(BaseModel):
+    operation: str = "AU chat"
+    session_key: str | None = None
     schema_version: int = 2
     trace_id: str = Field(default_factory=lambda: uuid4().hex)
     turn_id: str
@@ -94,8 +96,14 @@ def synthetic():
     return bool(ctx and ctx[0].mode == "evaluation" and ctx[0].case_id)
 
 
+def capture_allowed():
+    ctx = _active.get()
+    return bool(ctx and settings.AU_ENV=="local" and ctx[0].mode!="production"
+                and (synthetic() or settings.AU_TRACE_EXCERPTS))
+
+
 def _redact(value):
-    for secret in (settings.ADMIN_SECRET_KEY, settings.GROQ_API_KEY, settings.QDRANT_API_KEY,
+    for secret in (settings.LANGFUSE_SECRET_KEY, settings.AU_FLOW_TOKEN,settings.ADMIN_SECRET_KEY, settings.GROQ_API_KEY, settings.QDRANT_API_KEY,
                    settings.POSTGRES_APP_PASSWORD.get_secret_value(), *(os.getenv(k) for k in SECRET_KEYS)):
         if secret:
             value = value.replace(secret, "[redacted]")
@@ -131,7 +139,7 @@ def event(stage, outcome="complete", duration_ms=None, *, _span=None, _parent_id
             else:
                 value = _safe(value)
             fields[key] = value
-        if synthetic() and _content:
+        if capture_allowed() and _content:
             for key, value in _content.items():
                 if isinstance(value, str) and value:
                     from app.guardrails.input_guard import sanitize_pii
@@ -144,7 +152,7 @@ def event(stage, outcome="complete", duration_ms=None, *, _span=None, _parent_id
 
 
 def capture(stage, **content):
-    if synthetic():
+    if capture_allowed():
         event(stage, _content=content)
 
 
@@ -155,7 +163,7 @@ def turn_metrics():
         return {}
     trace, start = active
     events = list(trace.events)
-    calls = [e for e in events if e.stage.startswith("llm.")]
+    calls = [e for e in events if e.span_id and e.stage.startswith("llm.")]
     usage_rows = [e for e in events if e.stage == "usage"]
     def elapsed(*names):
         return round(sum(e.duration_ms or 0 for e in events if e.stage in names), 1)
@@ -181,6 +189,13 @@ def turn_metrics():
 
 
 def _export(trace):
+    if os.getenv("AU_TRACE_EXPORT")=="langfuse":
+        try:
+            from app.langfuse_export import submit
+            submit(trace)
+        except Exception:
+            logger.warning("Optional Langfuse export unavailable")
+        return
     if os.getenv("AU_TRACE_EXPORT") not in ("otel", "logfire"):
         return
     try:
@@ -191,7 +206,7 @@ def _export(trace):
 
 
 @contextmanager
-def turn_trace(turn_id, *, synthetic_case=None, folder=None):
+def turn_trace(turn_id, *, synthetic_case=None, folder=None, session=None, operation="AU chat"):
     mode = os.getenv("AU_TRACE_MODE", "development" if os.getenv("AU_TRACE") == "1" else "off")
     if mode not in ("production", "development", "evaluation"):
         yield None
@@ -199,6 +214,7 @@ def turn_trace(turn_id, *, synthetic_case=None, folder=None):
     if mode == "evaluation" and not synthetic_case:
         mode = "development"
     trace = TurnTrace(turn_id=fingerprint(turn_id), started=datetime.now(timezone.utc), mode=mode,
+                      operation=operation, session_key=fingerprint(session) if session else None,
                       case_id=_safe(synthetic_case) if mode == "evaluation" else None)
     token = _active.set((trace, perf_counter()))
     root = _parent.set(None)
@@ -291,7 +307,8 @@ def model_call(role, runnable, messages, *, model_name=None):
     provider = getattr(runnable, "provider", "groq")
     with span("llm." + role, model=model, provider=provider,
               prompt_version=fingerprint(messages[0][1])):
-        capture("llm.input", system=messages[0][1], user=messages[-1][1])
+        if role != "safety":
+            capture("llm.input", system=messages[0][1], user=messages[-1][1])
         try:
             if provider == "deepseek":
                 result = runnable.invoke(messages)
@@ -309,12 +326,14 @@ def model_call(role, runnable, messages, *, model_name=None):
         except provider_budget.BudgetBlocked as exc:
             event("provider.limit", "blocked", provider=provider, reason=str(exc))
             raise
-        if synthetic():
+        if capture_allowed():
             try:
                 output = result.model_dump() if isinstance(result, BaseModel) else result
                 if isinstance(output, dict):
                     output = {k: v for k, v in output.items() if k in (
-                        "answer", "intent", "clarification", "search_query", "conversation_kind", "source_numbers")}
+                        "answer", "intent", "clarification", "search_query", "conversation_kind", "source_numbers",
+                        "claims","unresolved_conflict","subqueries","needs_scope","memory_action",
+                        "supported_ids","covered_turns","resolutions","verdict")}
                 capture("llm.output", result=getattr(result, "content", None) or json.dumps(output, ensure_ascii=False))
             except Exception:
                 event("llm.output", "unavailable")
@@ -328,7 +347,7 @@ def ranked(stage, rows):
         event(stage, rank=rank, point=getattr(row, "point_id", None), parent=row.parent_id,
               fusion=getattr(row, "rrf_score", None), rerank=getattr(row, "rerank_score", None),
               score=getattr(row, "score", None), page=row.is_page_match,
-              _content={"passage": getattr(row, "text", None), "url": getattr(row, "url", None)})
+              _content={"passage": (getattr(row, "text", None) or getattr(row,"full_text",""))[:1800], "url": getattr(row, "url", None)})
 
 
 def evidence(sources):

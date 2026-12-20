@@ -38,8 +38,8 @@ def configure(folder):
     if (any(Path(getattr(settings,k)).resolve()!=Path(v).resolve() for k,v in stores.items())
             or settings.PARENT_DB_PATH.resolve()!= (INDEX/"parent_chunks.db").resolve()
             or not settings.PARENT_DB_PATH.is_file() or settings.QDRANT_COLLECTION!=COLLECTION
-            or settings.QDRANT_URL.rstrip("/") not in {"http://localhost:6337","http://127.0.0.1:6337"}):
-        raise ValueError("Expected isolated writable stores and local V2 Qdrant on port 6337")
+            or settings.QDRANT_URL.rstrip("/") not in {"http://localhost:6339","http://127.0.0.1:6339"}):
+        raise ValueError("Expected isolated writable stores and local V3 Qdrant on port 6339")
 
 
 def collect(folder, pending, replay, origin, api, recovery):

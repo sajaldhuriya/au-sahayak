@@ -13,8 +13,8 @@ sys.path.insert(0, str(ROOT / "backend"))
 OUT = ROOT / "data/indexes/v2_cpu"
 BASE = OUT / "build_inputs"
 RAW = OUT / "raw"
-URL = "http://127.0.0.1:6337"
-NAME = "au_bank_rag_v2"
+URL = "http://127.0.0.1:6339"
+NAME = "au_bank_rag_v3"
 os.environ.update(HF_HUB_OFFLINE="1", QDRANT_URL=URL, QDRANT_COLLECTION=NAME,
                   QDRANT_API_KEY="", RAW_JSON_PATH=str(RAW / "au_bank_rag_clean.json"),
                   STATE_DB_PATH=str(OUT / "ingestion_state.db"),

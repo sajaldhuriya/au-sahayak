@@ -60,7 +60,10 @@ def run_ingestion_pipeline(full_rebuild: bool = False, *, cache_path: Path | Non
     t0 = time.perf_counter()
     logger.info("Loading and deduplicating dataset...")
     with detector.write_transaction() as connection:
-        total_raw, deduped_records = detector.load_and_dedup(progress=progress) if progress else detector.load_and_dedup()
+        from app.observability import span,event
+        with span("ingest.extract"):
+            total_raw, deduped_records = detector.load_and_dedup(progress=progress) if progress else detector.load_and_dedup()
+            event("source.records",count=total_raw,selected=len(deduped_records))
         if not deduped_records:
             raise RuntimeError("Refusing to replace the index with an empty source snapshot")
         delta = detector.detect_changes(
@@ -122,7 +125,9 @@ def run_ingestion_pipeline(full_rebuild: bool = False, *, cache_path: Path | Non
         timings["init_models_and_qdrant_s"] = round(time.perf_counter() - t0, 2)
 
         t0 = time.perf_counter()
-        parents, children, record_point_map, dropped_stubs = chunker.chunk_records(delta.to_upsert)
+        with span("ingest.chunk",count=len(delta.to_upsert)):
+            parents, children, record_point_map, dropped_stubs = chunker.chunk_records(delta.to_upsert)
+            event("ingest.chunks",count=len(children),selected=len(parents))
         timings["chunking_s"] = round(time.perf_counter() - t0, 2)
         logger.info(
             "Chunking complete in %.2fs: %d parent chunks | %d child chunks | %d stubs dropped",
@@ -135,7 +140,8 @@ def run_ingestion_pipeline(full_rebuild: bool = False, *, cache_path: Path | Non
         t0 = time.perf_counter()
         if progress:
             from app.ingestion.refresh import embed_pending
-            embedded_chunks = embed_pending(embedder, children, qdrant, progress)
+            with span("ingest.embed",model=settings.DENSE_MODEL_NAME,count=len(children)):
+                embedded_chunks = embed_pending(embedder, children, qdrant, progress)
             progress(stage="Updating index")
         else:
             embedded_chunks = embedder.embed_chunks(children, batch_size=16)
@@ -156,7 +162,8 @@ def run_ingestion_pipeline(full_rebuild: bool = False, *, cache_path: Path | Non
         })
         pending = SemanticCache.begin_refresh(cache_path)
         qdrant.ensure_collection(dense_dim=embedder.dense_dim)
-        upserted_points = qdrant.upsert_chunks(embedded_chunks)
+        with span("tool.qdrant_upsert",count=len(embedded_chunks)):
+            upserted_points = qdrant.upsert_chunks(embedded_chunks)
         timings["qdrant_upsert_s"] = round(time.perf_counter() - t0, 2)
 
         # Replacement points can reuse their deterministic IDs.

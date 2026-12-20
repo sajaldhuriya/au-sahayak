@@ -20,6 +20,7 @@ from app.graph.updates import NoEvidenceDecision
 from app.guardrails import grounding
 from app.observability import capture, event, evidence, model_call, ranked, span
 from app.graph.conversation import RESPONSES, conversation_kind
+from app.graph.scope import application_route
 from app.graph.state import AgentState, CitationItem, IntentType
 from app.graph.trace import TraceStep
 from app.graph.updates import EvidenceDecision, GenerationRequest, GenerationResult, IntentDecision, PlannedIntent
@@ -31,6 +32,7 @@ from app.guardrails import (
 )
 from app.guardrails.context_sanitizer import complete_excerpt, readable_excerpt
 from app.retrieval.parent_expander import AUBankRetriever
+from app.retrieval.query_plan import plan
 from app.guardrails.input_guard import sanitize_pii
 from app.guardrails import safety
 from app.guardrails.grounding import ClaimAudit, SingleRequestAudit, check_claims, review_messages, valid_resolutions
@@ -333,23 +335,33 @@ class GraphNodes:
         if state.support_choice == "continue":
             return {"intent": "troubleshooting", "search_query": state.search_query,
                     "classifier": "local_rules"}
+        scoped = application_route(state)
+        if scoped:
+            event("routing.scope", "clarify" if scoped.get("needs_clarification") else "resolved")
+            return scoped
+
         def unavailable():
             if kind := conversation_kind(query):
                 return self.direct_reply(state, kind)
             if not state.pending_requests:
                 return self.local_route(state)
             event("memory.resolve", "unavailable")
-            retry = {
-                "en": "I couldn't connect that reply to your earlier request. Could you repeat the details together?",
-                "hi": "मैं आपके जवाब को पहले सवाल से जोड़ नहीं पाया। क्या आप दोनों बातें साथ में बता सकते हैं?",
-                "hinglish": "Main aapka jawab pehle sawaal se jod nahi paaya. Dono baatein saath mein bata sakte hain?",
-            }
-            return {"intent": "faq_inquiry", "classifier": "classifier_fallback",
-                    "needs_clarification": True, "memory_action": "pause", "answer": retry[state.language]}
+            # A failed classifier isn't missing information from the user. Use the
+            # screened local route and let English search resolve an in-scope reply.
+            local = self.local_route(state)
+            if local["intent"] in {"troubleshooting", "explicit_escalation", "conversation"}:
+                return local
+            if (dialogue.switched(query, state.pending_requests[-1]) or
+                    GENERAL_AI_QUESTION.fullmatch(query) or offline.outside(offline.normalize(query))):
+                return local
+            return {"intent": "faq_inquiry", "classifier": "classifier_fallback", "cached_answer": None,
+                    "prior_query": state.pending_requests[0], "pending_requests": state.pending_requests,
+                    "memory_action": "continue"}
 
         if self._intent_router is None and not self._backup:
             return unavailable()
         context = {
+            "clarification_budget": 0 if state.pending_requests else 1,
             "unanswered_user_requests": state.pending_requests,
             "recent_conversation": self.recent_conversation(state),
             "recent_source_labels": list(state.discovery_hints.values())[:3],
@@ -411,10 +423,17 @@ class GraphNodes:
             return {**route, "intent": "faq_inquiry", "search_query": self.safe_search_query(decision.search_query)}
         if active and state.failure_reason and decision.intent in {"banking", "clarification"}:
             return {**route, "intent": "faq_inquiry", "search_query": self.safe_search_query(decision.search_query)}
-        if decision.needs_scope and decision.intent in {"banking", "clarification"}:
+        clarify = decision.intent == "clarification" or (decision.needs_scope and decision.intent == "banking")
+        if clarify and active:
+            # The user already answered a question. Resolve the combined request
+            # instead of asking for progressively narrower preferences.
+            event("routing.scope", "search_after_clarification")
+            return {**route, "intent": "faq_inquiry", "cached_answer": None,
+                    "search_query": self.safe_search_query(decision.search_query)}
+        if clarify:
             question = (decision.clarification or "").strip()
             valid = (question.endswith("?") and question.count("?") == 1 and len(question) <= 200
-                     and not re.search(r"\d|https?://|[.!](?:\s|$)", question)
+                     and not re.search(r"\d|₹|%|https?://|[.!](?:\s|$)", question, re.I)
                      and not sanitize_pii(question)[1]
                      and not any(question.casefold() == turn["content"].strip().casefold()
                                  for turn in state.chat_history[-6:] if turn["role"] == "assistant"))
@@ -427,7 +446,8 @@ class GraphNodes:
                     "hinglish": "Aap kis product ya variant ki baat kar rahe hain? Sirf naam batayein.",
                 }.get(reply_language, "Which product or variant do you mean?")
             event("routing.scope", "clarify")
-            return {**route, "intent": "faq_inquiry", "answer": question, "needs_clarification": True}
+            return {**route, "intent": "faq_inquiry", "answer": validate_output_answer(question, [], []),
+                    "needs_clarification": True}
         if decision.intent == "banking":
             search_query = self.safe_search_query(decision.search_query)
             parts = []
@@ -441,11 +461,6 @@ class GraphNodes:
             if decision.intent == "explicit_escalation" and not dialogue.allows_escalation_offer(query):
                 return self.local_route(state)
             return {**route, "intent": decision.intent, "search_query": self.safe_search_query(decision.search_query)}
-        if decision.intent == "clarification":
-            answer = validate_output_answer(decision.clarification or "", [], [])
-            if answer:
-                return {**route, "intent": "faq_inquiry", "answer": answer, "needs_clarification": True}
-            return {**route, "intent": "faq_inquiry"}
         if decision.intent == "out_of_scope" and self.has_banking_context(state) and not offline.outside(offline.normalize(query)):
             return {**route, "intent": "faq_inquiry", "search_query": self.safe_search_query(decision.search_query)}
         return {**route, "intent": "out_of_scope", "answer": SCOPE_REPLY.get(reply_language, SCOPE_REPLY["en"])}
@@ -568,7 +583,9 @@ class GraphNodes:
             return candidate
         if state.selected_topic_id and self.english_terms(candidate):
             return candidate
-        routed = state.classifier in ("groq", "deepseek")
+        routed = state.classifier in ("groq", "deepseek") or (
+            state.classifier == "local_rules" and state.memory_action == "continue" and bool(state.pending_requests)
+        )
         if self.english_terms(candidate) and (
                 (routed and state.search_query) or
                 (not routed and self.llm is None and not self._backup)):
@@ -597,8 +614,8 @@ class GraphNodes:
                 batch = self.retriever.retrieve(query=query, original_query=None,
                                                 current_url=state.current_url, category=state.category,
                                                 top_n=getattr(settings, "FINAL_PARENT_TOP_N", 5))
-                parents = sanitize_retrieved_parents(batch.results, query)
-                return select_evidence(query, parents, self.confidence_threshold)[:3]
+                parents = sanitize_retrieved_parents(batch.results, batch.query)
+                return select_evidence(batch.query, parents, self.confidence_threshold)[:3]
         except TurnCancelled:
             raise
         except Exception as exc:
@@ -613,11 +630,16 @@ class GraphNodes:
             elif state.intent != "faq_inquiry" and state.diagnostic_notes:
                 search_query = f"{state.diagnostic_notes[0]} | {state.sanitized_query}"
             elif state.prior_query:
-                search_query = f"{state.prior_query} | {state.sanitized_query}"
+                search_query = plan(state.sanitized_query, state.prior_query).primary
             elif state.product_context and PAGE_REFERENCE.search(search_query) and not NAMED_PRODUCT.search(search_query):
                 search_query = f"{state.product_context} | {search_query}"
 
         candidate = search_query
+        if not self.llm and not self._backup and not state.search_query:
+            previous = next((t.get("content", "") for t in reversed(state.chat_history[-6:])
+                             if t.get("role") == "user" and t.get("content") != state.sanitized_query), "")
+            local = plan(candidate, previous if not state.prior_query and candidate == state.sanitized_query else "")
+            candidate = self.safe_search_query(local.primary) or candidate
         search_query = self.english_search(state, candidate)
         event("query.rewrite", "ready" if search_query else "unavailable",
               rewritten=bool(search_query and search_query != state.sanitized_query),
@@ -643,12 +665,14 @@ class GraphNodes:
             search_query = raw
         retrieval_res = self.retriever.retrieve(
             query=search_query,
-            original_query=state.sanitized_query if dual and not short_name else None,
+            original_query=(self.safe_search_query(state.sanitized_query) if not state.pending_requests and not state.selected_topic_id
+                            and (dual or not short_name) else None),
             current_url=next((t["url"] for t in state.candidate_topics
                               if t["id"] == state.selected_topic_id), state.current_url),
             category=state.category,
             top_n=getattr(settings, "FINAL_PARENT_TOP_N", 5),
         )
+        search_query = retrieval_res.query or search_query
         with span("sanitize"):
             parents = sanitize_retrieved_parents(retrieval_res.results, search_query)
         for before, after in zip(retrieval_res.results, parents):
@@ -681,11 +705,16 @@ class GraphNodes:
             groups = [selected]
             parts = {}
             primary_key = " ".join(search_query.casefold().split())
+            def signature(text):
+                # Preserve negations, numbers and comparison operators for distinct questions.
+                return tuple(re.findall(r"\w+(?:[.,]\d+)*%?|[<>≤≥=₹$]+",text.casefold()))
+            seen_parts={signature(primary_key)}
             for part in state.subqueries[:2]:
                 query = self.safe_search_query(part)
                 key = " ".join((query or "").casefold().split())
-                if query and key != primary_key and self.english_terms(query):
+                if query and key != primary_key and self.english_terms(query) and signature(query) not in seen_parts:
                     parts.setdefault(key, query)
+                    seen_parts.add(signature(query))
             checkpoint()
             if len(parts) > 1:
                 with span("retrieval.parallel", count=len(parts)):
@@ -752,7 +781,7 @@ class GraphNodes:
                 return missing(reason)
             if recovery is not None:
                 recovery.rejected(reason)
-            if recovery is None or recovery.stopped or recovery.repaired or repair_reason:
+            if settings.AU_SINGLE_PASS or recovery is None or recovery.stopped or recovery.repaired or repair_reason:
                 return missing(reason)
             recovery.repaired = True
             event("writer.repair", "started", reason=reason)
@@ -779,6 +808,14 @@ class GraphNodes:
         sources = list(unique.values())
         if not getattr(state, "selected_topic_id", None):
             sources.sort(key=lambda pair: source_type(pair[0].url) == "blog")
+        from app.graph.source_budget import prepare
+        sources = prepare(sources, preserve=bool(disputed or getattr(state, "selected_topic_id", None)),
+                          query=state.search_query or state.sanitized_query)
+        event("writer.budget",selected=len(sources),count=len(unique),chars=sum(len(t) for _,t in sources))
+        if not sources:
+            if gaps is not None:
+                gaps.append("insufficient_evidence")
+            return None
         evidence(sources)
         pairs = disputed_rates(sources, state.search_query or state.sanitized_query)
 
@@ -892,7 +929,7 @@ class GraphNodes:
                                    dropped_claims=dropped_claims)
         turns = 1 if getattr(state, "request_mode", "") == "refine" else len(state.pending_requests) + 1
         try:
-            for attempt in range(2):
+            for attempt in range(1 if settings.AU_SINGLE_PASS else 2):
                 audit = schema.model_validate(self._call(role, reviewer, messages))
                 verdict = audit.result(len(draft.claims), turns)
                 if verdict == "accepted" and getattr(state, "selected_topic_id", None) and 1 not in draft.source_numbers:
@@ -922,7 +959,7 @@ class GraphNodes:
                 if verdict not in {"invalid_claim_ids", "invalid_turn_ids"} or attempt:
                     break
                 if recovery is not None:
-                    if recovery.rechecked:
+                    if recovery.rechecked or settings.AU_SINGLE_PASS:
                         break
                     recovery.rechecked = True
                 event("review_retry", verdict)
@@ -971,6 +1008,15 @@ class GraphNodes:
         return {"answer": answer, "answer_source": writer_provider, "citations": citations}
 
     def grounded_answer_node(self, state: AgentState) -> dict:
+        if state.search_query == "" and state.pending_requests:
+            service_error = {
+                "en": "I couldn’t process your reply right now. Please try again later.",
+                "hi": "अभी आपका जवाब समझने में समस्या आ रही है। कृपया थोड़ी देर बाद फिर कोशिश करें।",
+                "hinglish": "Abhi aapka jawab process nahi ho paaya. Thodi der baad phir koshish karein.",
+            }
+            return {"answer": service_error.get(state.language, service_error["en"]),
+                    "answer_source": "no_evidence", "generation_failed": True,
+                    "fallback_reason": "weak_evidence", "citations": []}
         if state.search_query == "":
             prompts = {
                 "hi": "अभी अनुवाद उपलब्ध नहीं है। क्या आप अपना सवाल अंग्रेज़ी में लिख सकते हैं?",
@@ -986,7 +1032,21 @@ class GraphNodes:
         local = self.local_evidence(parents)
         if state.selected_topic_id and (not local or local[0][0].url != parents[0].url):
             return triage.unavailable(state, "topic_unavailable")
+        if settings.AU_ENV=="local" and settings.AU_LOCAL_EXCERPTS and not self.llm and not self._backup:
+            return self.preview(local)
         return self.answer_with_evidence(state, local)
+
+    @staticmethod
+    def preview(local):
+        """Offline development only. Explicitly label excerpts and never initiate actions."""
+        evidence(local)
+        for item, body in local:
+            text = complete_excerpt(body, 800)
+            if text and "[FILTERED]" not in text:
+                return dict(answer="Offline source excerpt · " + validate_output_answer(
+                    text, [], [], citation_urls=[item.url]), answer_source="local_excerpt",citations=[item])
+        return dict(answer="No matching AU excerpt was found. Please clarify the service or product.",
+                    answer_source="no_evidence",needs_clarification=True,citations=[])
 
     @staticmethod
     def local_evidence(parents):
@@ -1030,9 +1090,21 @@ class GraphNodes:
             reason = recovery.last_failure or (gaps[-1] if gaps else "validation_failed")
             event("web.gate", "skipped", reason="disabled")
             return dict(answer="", evidence_gap=True, failure_reason=reason, citations=[])
-        # Legacy opt-in recovery.
+        # Try a second local query before consulting official pages.
         query = state.search_query or state.sanitized_query
-        if gaps and local and (state.subqueries or gaps[-1] in {"conflict", "missing_evidence", "unresolved_coverage"}):
+        if settings.AU_SINGLE_PASS:
+            event("recovery", "disabled",reason="single_pass")
+            message = {
+                "en":"I couldn't verify this from AU's published information. Please confirm the applicable terms with AU Bank.",
+                "hi":"एयू की उपलब्ध जानकारी से इसकी पुष्टि नहीं हुई। कृपया लागू शर्तें एयू बैंक से जाँच लें।",
+                "hinglish":"AU ki published information se iski pushti nahi ho paayi. Kripya AU Bank se applicable terms confirm karein.",
+            }.get(state.language,"I could not verify this from AU's published information.")
+            if recovery.disputed:
+                message=rag_prompts.CONFLICT_REPLY.get(state.language,message)
+            return dict(answer=message,
+                        answer_source="no_evidence", fallback_reason="weak_evidence", citations=[])
+        if gaps and (state.subqueries or gaps[-1] in {"no_sources", "insufficient_evidence", "conflict",
+                                                       "missing_evidence", "unresolved_coverage"}):
             phrase = self._generate(rag_prompts.EXPAND, json.dumps({
                 "question": state.sanitized_query, "searches": [query, *state.subqueries],
                 "unanswered_user_requests": state.pending_requests,
@@ -1055,6 +1127,8 @@ class GraphNodes:
                         return result
         if recovery.disputed:
             return triage.support(state, "conflict")
+        if recovery.last_failure == "provider_unavailable":
+            return triage.unavailable(state, recovery.last_failure)
         # Only an explicit evidence gap permits a network lookup.
         search = bool(gaps) and gaps[-1] in {
             "no_sources", "insufficient_evidence", "missing_evidence", "conflict", "unresolved_coverage",
@@ -1101,7 +1175,10 @@ class GraphNodes:
                 started = time.perf_counter()
         if search:
             checkpoint("web")
-        candidates = self.web_fallback.search(query, **options) if search else []
+        candidates = []
+        if search:
+            with span("tool.official_web"):
+                candidates = self.web_fallback.search(query, **options)
         checkpoint()
         web_hits = [hit for hit in sanitize_web_hits(candidates)
                     if urlsplit(hit.url).path.rstrip("/") != "/service-fee" and new_evidence(hit)]
@@ -1140,34 +1217,21 @@ class GraphNodes:
                     "answer_source": "no_evidence", "fallback_reason": "weak_evidence",
                     "citations": [], "trace": trace, "used_web_fallback": False}
 
-        answer = self._generate(
-            rag_prompts.CLARIFY,
-            json.dumps({"language": state.language, "question": state.sanitized_query,
-                        "search_query": state.search_query, "prior": state.prior_query,
-                        "unanswered_user_requests": state.pending_requests,
-                        "page": state.product_context,
-                        "source_labels": [item.title[:120] for item, _ in [*local, *web]][:8],
-                        "reason": gaps[-1] if gaps else "verification_failed"}, ensure_ascii=False, separators=(",", ":")),
-        ) if self.llm is not None or self._backup else None
-        if answer and (not answer.endswith("?") or answer.count("?") != 1
-                       or len(answer) > 200 or sanitize_pii(answer)[1]
-                       or re.search(r"[0-9₹%]|https?://|[.!](?:\s|$)", answer)
-                       or any(answer.casefold() == entry.get("content", "").strip().casefold()
-                              for entry in state.chat_history[-6:] if entry.get("role") == "assistant")):
-            answer = None
+        # Only intent routing can request product scope. A rejected draft is
+        # a verification failure, not a reason to interrogate the customer.
         fallback = {
-            "en": "I couldn’t confirm that detail. I can help with a related question, or you can check with AU Bank support.",
-            "hinglish": "Main ye detail confirm nahi kar paaya. Aap koi aur sawaal pooch sakte hain ya AU Bank support se sampark kar sakte hain.",
-            "hi": "मैं इस जानकारी की पुष्टि नहीं कर सका। आप इससे जुड़ा कोई और सवाल पूछ सकते हैं या AU बैंक सहायता से संपर्क कर सकते हैं।",
+            "en": "I couldn’t verify this detail in AU Bank’s published information.",
+            "hinglish": "AU Bank ki published jaankari se main is baat ki pushti nahi kar paaya.",
+            "hi": "मैं एयू बैंक की प्रकाशित जानकारी से इस बात की पुष्टि नहीं कर सका।",
         }
-        if not answer and self.model_route() == "local":
+        if self.model_route() == "local":
             fallback = {
                 "en": "I can’t verify this while my answer service is offline. Please try again shortly.",
                 "hi": "अभी उत्तर सेवा उपलब्ध नहीं है, इसलिए मैं पुष्टि नहीं कर सकता। कृपया थोड़ी देर बाद फिर कोशिश करें।",
                 "hinglish": "Abhi answer service offline hai, isliye main verify nahi kar sakta. Thodi der baad phir try karein.",
             }
-        return {"answer": validate_output_answer(answer, [], []) if answer else fallback.get(state.language, fallback["en"]),
-                "answer_source": self._last_provider.get() if answer else "no_evidence", "needs_clarification": True,
+        return {"answer": fallback.get(state.language, fallback["en"]),
+                "answer_source": "no_evidence", "fallback_reason": "weak_evidence",
                 "citations": [], "trace": trace, "used_web_fallback": bool(web_hits)}
 
     def diagnostic_question_node(self, state: AgentState) -> dict:

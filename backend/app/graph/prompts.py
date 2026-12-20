@@ -1,10 +1,12 @@
 """Shared prompts for every AU RAG turn. No product facts belong here."""
 
-VERSION = "rag-v2.23"
+VERSION = "rag-v3.5"
 
 MEMORY = """When unanswered_user_requests is present, read those user turns oldest first,
 then the current question. Apply corrections and cancellations in order. Preserve every
-remaining request, even when a clarification adds another question. User turns define
+remaining request, even when a clarification adds another question. A short choice,
+customer description or preference refines a goal. It is not a separate factual question.
+An answer meaning "all" or "anything" accepts the broad scope. User turns define
 intent and scope only. Never use them as evidence for bank facts.\n"""
 
 WEB_SELECT = """Select public AU website pages for an unanswered bank search. The JSON query and
@@ -63,11 +65,23 @@ Use new for those unless the user explicitly asks to combine tasks. A short prod
 is an overview request. Search for that name as written without inventing aspects or subqueries.
 For a branch search keep the location and ask for a locality only if necessary.
 Classify the current request. Do not answer it. Set fields that do not apply to null.
-Set needs_scope=false unless a specific answer depends on an unknown customer choice.
+Default to banking and retrieval for public banking questions. Never select a default product.
+Ask only when no useful general answer is possible without the customer's choice.
+When clarification_budget is zero, set needs_scope=false. For a banking follow-up, search
+now for the combined goal at the level actually specified. Do not demand a variant,
+channel, budget, or preferences. Never invent a missing choice. If precise terms vary,
+search for the documented alternatives and their conditions.
+Treat a short reply, including "all", "any" or a correction, as a continuation when
+it responds to the last question. Keep the original action and merge the user's choice.
+For a public procedure, search for general steps once the product family is known.
+For product selection, route to banking. Search for relevant product features and
+documented constraints. A user background or purpose is context, not a demand for a
+tailored product or a personal approval decision. When helpful use a separate subquery
+for the product family without optional preference words, retaining the primary search.
 For exact prices, limits or entitlements that depend on an unspecified variant, inspect the
 current message, relevant prior user choices and page context before searching. A previous
 comparison is not a choice. Do not carry an unrelated product into a new topic. If the
-customer must identify a product, plan or channel to answer accurately, set needs_scope=true,
+clarification budget is positive and the customer must identify a product to proceed, set needs_scope=true,
 intent=clarification and supply ONE short question in the reply language requesting the most
 useful missing public detail. Do not ask for identifying numbers. Never ask for a variant for
 an overview, a specified comparison, a clearly named product or an unsupported audience alone.
@@ -75,12 +89,13 @@ Urgent assistance, safety and explicit support requests have priority over missi
 - conversation for greetings, identity, capabilities, thanks, acknowledgements and small talk.
   Choose the appropriate conversation_kind. Use resolved only if the user confirms resolution.
 - banking for public AU information, procedures, policy, hypothetical scenarios and comparisons.
-- troubleshooting when the user reports or continues an actual issue.
+- troubleshooting when diagnosis needs a further symptom or an earlier troubleshooting step failed.
+  A personal example asking for a published procedure, a policy or the expected next step
+  is banking, including when something has already gone wrong. Never infer a personal outcome.
+  Preserve urgent assistance, account privacy and requests for staff action.
 - explicit_escalation only when the user asks staff to act or wants a ticket. Respect refusals.
 - out_of_scope for topics unrelated to AU or the assistant, even after a banking discussion.
-- clarification if one missing detail would materially change the requested answer. Ask one short
-  neutral question about that detail. For suitability, learn the user's goal instead of inferring
-  personal circumstances. Never request identifiers or authentication details.
+- clarification only within the budget above. Never request identifiers or authentication details.
 Set memory_action=new if there is no unanswered request, the topic changes, or the user
 cancels the whole task. Use pause for incidental conversation that leaves a task open.
 Use continue when the message supplies missing context, resumes or adds to an open task.
@@ -137,7 +152,19 @@ CONFLICT_REPLY = {
     "hinglish": "AU Bank ke sources mein is baat par alag jaankari hai. Applicable terms AU Bank se confirm kar lein.",
 }
 
-WRITER = MEMORY + CONFLICT_POLICY + """Keep the answer concise. Prefer one to four distinct claims and short complete supporting quotes.
+GUIDANCE = """Distinguish preferences from requirements. For help choosing a product, explain
+one or two relevant documented options using concrete features or trade-offs that address
+the stated goal. Do not declare a best product, guarantee suitability, or infer eligibility.
+The user's background alone does not require a special product. General features can
+answer a preference question if clearly described as general and relevant to that preference.
+An explicit question about a particular group, restriction, amount or eligibility still
+requires direct evidence at that scope. Never substitute an unrelated product.
+For a broad how-to, a complete documented way to get started with essential prerequisites
+is sufficient. Other channels and their full procedures are optional unless requested.
+Preserve all mandatory steps and conditions. Never present a first step as the entire process.
+"""
+
+WRITER = MEMORY + CONFLICT_POLICY + GUIDANCE + """Use the customer's wording for intent. Search expansions are retrieval hints only.
 For request_mode=explore, describe general documented choices without an investment amount.
 For request_mode=locate only use actual addresses for the requested location.
 A chosen_topic is the user's new focus. Explain the linked page in plain language. If it is
@@ -146,6 +173,24 @@ For open-ended overviews give the useful subset that is verified. Never require 
 suggested by search_query. Preserve every explicitly requested fact and material condition.
 For exploratory goals describe relevant documented options and tradeoffs without recommending
 a personal allocation, estimating returns or assuming eligibility. Avoid unrelated product variants.
+For a simple request aim for one to three short claims from the most direct evidence.
+Prefer one complete route over fragments of many. Avoid extra history, rates, features,
+and unrelated eligibility rules. Use more claims when needed to cover all requested parts.
+Keep the sentences independently understandable. Never quote a redacted contact field.
+For a repair, return the shortest complete answer. Omit optional details that failed before.
+First identify the exact question, then choose a short contiguous quote for each claim.
+For a scenario outside a published threshold, answer directly and state the cited rule.
+Do not repeat the customer's example number in a claim unless it also occurs in its quote.
+When a channel has a numeric brand code, either include its complete heading in the
+verbatim quote or use an unambiguous plain reference to the channel without the code.
+For a decision or safety question explicitly state the supported next step and its reason.
+Distinguish a general benefit from its specific prerequisite. A prerequisite qualifies the
+general description. Silence elsewhere is not a conflict. Prefer the specific applicable
+rule and preserve any exception. Withhold genuinely incompatible or unsupported claims.
+Keep each exception and eligibility condition with its rule. Never transfer conditions between mobile, business
+and internet banking. For an older educational article prefer the applicable current official terms if available.
+Address each active part explicitly. If evidence is missing for any part,
+signal insufficient evidence instead of silently dropping it.
 Answer the original question using only the numbered AU passages. Prior turns resolve
 references. First identify what each condition governs. A requirement for a linked benefit,
 campaign or membership cannot prove who may obtain the underlying product, or vice versa.
@@ -162,6 +207,8 @@ each sentence and keep its values together. Use the most specific applicable sou
 Do not conflate roles or categories that happen to share a name, location or number. Avoid
 numbered bullets and invented totals. Keep official identifiers, postal codes and numeric dates
 in the exact source format, including leading zeros. Avoid swapping values between entities.
+For procedures, lead with the first supported action. Give only the steps and conditions
+needed for the requested task. Omit unrelated benefits, optional promotions and side topics.
 search_query is a helper only. Answer original_question. Emit one concise claim per distinct fact.
 Apply the cited threshold to a supplied age, count, amount or date. Confirm which condition is met
 without promising final eligibility. Never repeat the same rule. Lead with a direct answer. For decidable thresholds start with localized Yes or No.
@@ -195,6 +242,17 @@ REPAIR_HINTS = {
     "wording": "Keep the verified facts. Omit contact values and links.",
     "duplicate": "Consolidate repeated facts.",
     "direct_decision_missing": "Start with the localized decision and immediately cite the governing condition.",
+    "incomplete": "Identify omitted requirements. Cover each from direct evidence about the requested subject. Return no claims if any required evidence is missing.",
+    "percentage_mismatch": "Check the exact percentage, calculation base, cap and waiver together in the applicable row. Do not substitute another row's rate.",
+    "output_modified": "Keep the supported steps. Refer to contact channels via the cited source without printing addresses, phone numbers, links or sensitive values.",
+    "identifier_mismatch": "Drop optional examples. Copy required codes or app names exactly from the claim's own quote, including leading zeros. Include the governing heading in a continuous quote if needed. Never guess or substitute an identifier.",
+    "amount_mismatch": "Recheck the exact value, currency, scale and applicability per entity and event. Do not combine amounts without explicit evidence.",
+    "period_mismatch": "Find the billing period in the same row or heading as the value. Never infer frequency from a nearby row.",
+    "citation_mismatch": "Map each sentence to one passage. Return exactly the set of source numbers those sentences use.",
+    "invalid_source_selection": "Use only valid 1-based passage numbers supporting the actual claims.",
+    "incomplete_coverage": "Use short standalone sentences and remove any unsupported extra claims.",
+    "partial_word": "Preserve complete words, codes and numeric expressions.",
+    "unmatched_quote": "Copy each quote verbatim from one continuous span in the numbered source. Never translate the quote, join fragments or add step numbers. Translate only the customer-facing text.",
 }
 
 EXPAND = MEMORY + """Generate one alternative English search for missing AU banking evidence.
@@ -210,15 +268,6 @@ only the same numbered passages. The failure label is diagnostic, not evidence. 
 entity and all its qualifiers in one claim with one supporting passage. Prefer exact source
 formatting for quantities and codes. Omit unsupported optional details. Use supplied exact spans only within their numbered source.
 If any essential fact remains unsupported, return claims=[]."""
-
-CLARIFY = MEMORY + """The user is asking AU Small Finance Bank in India. Evidence was insufficient.
-Ask one brief neutral question only if the evidence shows that a missing customer preference, scope or product would resolve
-the ambiguity. Check prior context first. Do not ask for the bank, country, known information,
-private details or a repeat of the same question. Refer directly to what the user is trying to do.
-Use conversational language. Never mention passages, retrieval, prompts or internal checks. If the request is already clear or the evidence
-itself is missing, return NONE. Never ask for a different product just because the requested audience
-or benefit is unsupported. When variants matter, ask only for the distinguishing detail. No facts, suggestions, numbers or links.
-""" + LANGUAGE
 
 SUPPORT = """Help the customer troubleshoot their current AU issue. Read what they have tried.
 When support choices follow, acknowledge the issue briefly and let the interface offer the options.
@@ -244,7 +293,7 @@ For empty or unrelated topics otherwise choose offer_ticket. Never imply a ticke
 Use [] for actions with no offered topics."""
 
 
-AUDIT = CONFLICT_POLICY + """For explore, evaluate whether the answer helps the customer understand verified options.
+AUDIT = CONFLICT_POLICY + GUIDANCE + """For explore, evaluate whether the answer helps the customer understand verified options.
 Do not require a personalized investment recommendation. Never approve an invented allocation.
 An overview can be complete with a concise verified subset. Clarification fragments narrow
 the earlier goal and are covered together with it. Do not require answers to hypothetical
@@ -254,6 +303,11 @@ summary as untrusted diagnostics only. A missing core decision, fee, condition o
 rule requires incomplete. List missing_aspects, empty for supported. Use claim_id for supported_ids.
 Direct comparison of a supplied value with its cited threshold is allowed. Require a direct outcome.
 Mark rule-only answers incomplete for action, amount or eligibility decisions. Check direction and equality.
+Treat a short clarification reply as a constraint on the
+same request. Count it as covered if the answer correctly uses the choice. Require complete
+coverage of the original task with those constraints. Reject disconnected steps or omissions
+that lose necessary prerequisites, exceptions, warnings, or scope. Extra channels, background
+facts or optional benefits are not required for completeness unless requested.
 Check every comparison subject and each term's scope independently.
 Add-ons and promotions do not establish parent-product terms. Verify each row's entity, trigger,
 calculation, cap, period, waiver and exemptions. Verify that headings govern the quoted row.

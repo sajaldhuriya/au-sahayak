@@ -76,6 +76,7 @@ EXCLUDE = re.compile(
     r"regulatory disclosures?|press releases?|disclosure|reports presentation|market research|"
     r"au insights|reporting|auctions?|tenders?|careers?|remuneration|wages|workplace|whistle blower|labour)\b")
 TOPICS = {
+    "customer rights": r"citizen(?: s|s)? charter|responsible business conduct(?: directions?)?",
     "fees": r"service fees?|schedule of charges|soc|fee reckoner|tariff|interest rates?|rates at a (?:quick )?glance|branch category",
     "protection": r"grievance|ombudsman|frauds?|dispute|chargeback|unauthori[sz]ed|customer protection|compensation|emergency contact|protection for bank depositors",
     "accounts": r"kyc|know your customer|nomination|account closure|customer updation|aof individual|deposit policy|senior citizen|term deposits?|recurring deposits?|retail fd",

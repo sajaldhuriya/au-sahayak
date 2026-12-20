@@ -2,26 +2,41 @@
 .env
 **/.venv/
 __pycache__/
-*.pyc
+*.py[cod]
 
 # Local Runtime Data & Databases
 frontend/node_modules/
 frontend/dist/
 frontend/test-results/
 run-logs/
+/V3.2-REVIEW.md
+/outputs/
+/private-index/
+# Historical experiment drivers stay local. Runtime, tests and current benchmark ship.
+/local_tools/compare_*.py
+/local_tools/evaluate_sections.py
+/local_tools/website_live.py
+/local_tools/website_report.py
+/local_tools/finish.ps1
+/local_tools/resume.ps1
+/local_tools/load_preview.py
+*.onnx.json
+*.bin
+*.pt
+*.pth
+*.wav
+*.webm
+*.mp3
+*.tar.zst
 
 # Local editor settings
 .vscode/
 
 # Local knowledge, evaluation artifacts, traces and credentials
 /data/*
-!/data/README.md
-.env.*
+.env*
 !/.env.example
-!/frontend/.env.example
 !/.env.production.example
-!/.env.staging.example
-.env-*
 *.env
 .envrc
 *.p12
@@ -40,9 +55,6 @@ node_modules/
 coverage/
 
 # Private credentials and local deployment state
-.env_*
-.envrc.*
-.env~
 .npmrc
 .netrc
 .aws/

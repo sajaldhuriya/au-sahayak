@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retrieval inspector | AU Sahayak</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f7f6fa;color:#30183f;font:15px/1.5 "Segoe UI",sans-serif}
+header{border-bottom:1px solid #e8e3ed;background:white}nav,main{margin:auto;width:min(1060px,92%)}nav,form,.row{display:flex;align-items:center;gap:12px}
+nav{min-height:68px;flex-wrap:wrap;padding:12px 0}strong{font-size:19px}strong i{color:#cc4c0d;font-style:normal}nav span{margin-right:auto;font-size:13px;color:#087158}
+a{color:#542782;text-underline-offset:3px;overflow-wrap:anywhere}h1{font-size:clamp(28px,4vw,38px);margin:36px 0 4px;letter-spacing:-1px}
+p{margin:4px 0 18px;color:#61566c}button,input{font:inherit;border:1px solid #d9cfe3;border-radius:9px;padding:11px 15px;background:white;color:inherit}
+input{flex:1;min-width:0}button{cursor:pointer;font-weight:600;transition:.15s}button:hover{background:#f2ecfa}form button,button[aria-pressed=true]{background:#51247a;color:white;border-color:#51247a}
+form button:hover,button[aria-pressed=true]:hover{background:#66348d}button:disabled{opacity:.65;cursor:wait}.row{flex-wrap:wrap;margin:14px 0;gap:8px}.row button{font-size:14px;padding:7px 12px}
+#examples button{border-radius:22px;font-weight:400}#msg{margin:24px 0 16px;font-weight:600;color:#542782}
+#metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:10px}
+article,.metric{padding:20px;background:white;border:1px solid #e8e3ed;border-radius:12px;margin-bottom:12px;overflow-wrap:anywhere}
+.metric{color:#675773;padding:14px}.metric b{display:block;color:#30183f;font-size:21px}
+h2{font-size:18px;margin:8px 0 3px}small{color:#665774;font-size:13px}.passage{white-space:pre-wrap;margin:14px 0 6px;max-height:310px;overflow:auto;color:#41394a}
+summary{color:#542782;cursor:pointer;font-weight:600;margin-top:12px}main{padding-bottom:44px}details .passage{padding:16px;background:#f7f6fa}
+#prior{width:100%;margin:6px 0 12px}#history{margin-top:12px;color:#5c4b67}
+</style></head><body>
+<header><nav><strong><i>AU</i> Sahayak</strong><span>Local search &nbsp; / &nbsp; V3</span>
+<a href="http://127.0.0.1:5175/?debug=1">Project portal</a><a href="http://127.0.0.1:6339/dashboard">Qdrant</a></nav></header>
+<main><h1>Retrieval inspector</h1>
+<p>Search your saved website and PDF passages. Compare the first matches with the reranked results and the full context. No chat API is called.</p>
+<form><input aria-label="Search question" placeholder="Enter a question without personal details" maxlength="600" required>
+<button id="run">Search</button></form><div class="row" id="examples"></div>
+<details id="history"><summary>Previous question and page context</summary><label for="prior">Previous customer question</label>
+<input id="prior" maxlength="600" placeholder="Optional · Enter the previous question without personal details">
+<label for="page">Optional page key</label><input id="page" maxlength="80" placeholder="For example, au-0101-app or savings"></details>
+<div role="status" id="msg"></div><div id="metrics"></div><div class="row" id="tabs"></div><div id="results"></div></main>
+<script>
+const get=id=>document.getElementById(id),form=document.querySelector('form'),input=document.querySelector('input');
+function add(root,tag,txt,cls=''){let el=document.createElement(tag);el.textContent=txt;el.className=cls;root.append(el);return el}
+for(const q of ['How do I get an education loan?','Can I get a study loan?','Savings account fees and charges']){
+ add(get('examples'),'button',q).onclick=()=>{if(!get('run').disabled){input.value=q;form.requestSubmit()}}
+}
+function show(data,mode){
+ const out=get('results');out.replaceChildren();
+ Array.from(get('tabs').children).forEach((b,i)=>b.setAttribute('aria-pressed',i===mode));
+ if(mode===3){
+  if(!data.evidence.length)add(out,'p','No local evidence survived selection. A live chat may need clarification or a second search.');
+  data.evidence.forEach((item,i)=>{
+   const card=add(out,'article','');add(card,'small','Evidence '+(i+1));add(card,'h2',item.title);
+   add(card,'small',item.url);add(card,'div',item.text,'passage')
+  });return;
+ }
+ const rows=mode===2?data.parents:[...data.children].sort((a,b)=>mode?a.after-b.after:a.before-b.before);
+ if(!rows.length)add(out,'p','No matches at this stage.');
+ rows.forEach((r,i)=>{
+  const card=add(out,'article',''),score=r.score==null?'unavailable':r.score.toFixed(4);
+  add(card,'small',mode===2?'Parent '+(i+1)+'   ·   Score '+score+'   ·   '+(r.kept?'Selected':'Filtered'):
+   'Hybrid #'+r.before+'   →   Reranked #'+r.after+'   ·   Fusion '+r.fusion.toFixed(4)+'   ·   Reranker '+score);
+  add(card,'h2',r.title||'Source passage');
+  try{const url=new URL(r.url);if(['http:','https:'].includes(url.protocol)){
+    const a=add(card,'a',url.href);a.href=url.href;a.target='_blank';a.rel='noopener noreferrer';
+  }}catch{}
+  add(card,'div',r.text,'passage');
+  const details=add(card,'details','');add(details,'summary',mode===2?'Full parent text and ID':'Chunk IDs');
+  add(details,'small','Parent '+r.parent+(r.point?' · Point '+r.point:''));
+  if(mode===2)add(details,'div',r.context,'passage');
+ })
+}
+form.onsubmit=async e=>{
+ e.preventDefault();if(!input.value.trim()||get('run').disabled)return;
+ for(const id of ['metrics','tabs','results'])get(id).replaceChildren();
+ const q=input.value.trim();get('run').disabled=true;get('msg').textContent='Searching the local index…';
+ try{
+  const res=await fetch('/inspect/search',{method:'POST',headers:{'Content-Type':'application/json','X-Local-Search':'1'},body:JSON.stringify({question:q,previous:get('history').open?get('prior').value:'',page:get('history').open?get('page').value.trim():''})});
+  if(!res.ok)throw Error(res.status===429?'A search is already running. Try again shortly.':'Search unavailable. Check the index and backend logs.');
+  const data=await res.json(),t=data.timings;
+  get('msg').textContent='Search query “'+data.query+'”'+(data.dual?' · Two searches fused':'')+(data.linked?' · Previous turn used':'')+(data.reranker?'':' · Reranker unavailable');
+  if(data.retry)get('msg').textContent+=' · Focused retry “'+data.retry+'”';
+  for(const [label,value] of [['Child matches',t.child_count],['Hybrid search',Math.round(t.hybrid_ms)+' ms'],['Reranking',Math.round(t.rerank_ms)+' ms'],['Parent lookup',Math.round(t.hydrate_ms)+' ms'],['Parent results',data.parents.length]]){
+   add(add(get('metrics'),'div',label,'metric'),'b',value)
+  }
+  ['1  Hybrid matches','2  Reranked passages','3  Parent context','4  Local evidence ('+data.evidence.length+')'].forEach((name,i)=>add(get('tabs'),'button',name).onclick=()=>show(data,i));show(data,2)
+ }catch(err){get('msg').textContent=err.message}finally{get('run').disabled=false}
+}
+</script></body></html>

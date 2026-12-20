@@ -267,6 +267,15 @@ class RefreshManager:
                 timer.cancel()
 
     def run(self):
+        from app.observability import turn_trace,span,event
+        from uuid import uuid4
+        with turn_trace(uuid4().hex,operation="AU refresh"), span("ingest.refresh"):
+            try:
+                self._run()
+            finally:
+                event("ingest.result",self.state.get("status","unknown"),count=self.state.get("pages",0))
+
+    def _run(self):
         try:
             raw = settings.RAW_JSON_PATH.parent
             if not (
@@ -284,7 +293,9 @@ class RefreshManager:
                 self.finish("failed", "Empty source snapshot. Check the active index.")
                 return
             try:
-                self.crawl(raw)
+                from app.observability import span
+                with span("tool.au_crawl"):
+                    self.crawl(raw)
             except (RuntimeError, OSError):
                 logger.exception("Live crawl unavailable, checking saved sources")
                 self.update(crawl_failed=True)
@@ -301,7 +312,7 @@ class RefreshManager:
                 )
 
             interactive = self.state["source"] == "Manual" and settings.AU_WEB_INTERACTIVE
-            with BrowserReader(interactive) as reader:
+            with span("tool.pdf_queue"), BrowserReader(interactive) as reader:
                 prepare(raw, limit=10000, preserve_verified=True, progress=checked,
                         reader=reader, report=self.report)
             self.update(stage="Extracting documents")

@@ -16,7 +16,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from app.observability import TurnCancelled, checkpoint, track_turn, turn_metrics
+from app.observability import TurnCancelled, checkpoint, track_turn
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -253,14 +253,11 @@ class Answer(BaseModel):
     snapshotId: Identifier
     whyThisAnswer: dict[str, str]
     fallbackReason: str | None = None
-    claims: list[dict] = Field(default_factory=list)
     citations: list[AnswerCitation] = Field(default_factory=list)
     actions: list[AnswerAction | SupportChoiceAction] = Field(default_factory=list)
-    trace: list[TraceStep] = Field(default_factory=list)
     ticket: ChatTicket | None = None
     cacheHit: bool
     latencyMs: float
-    metrics: dict[str, float | int] | None = None
     diagnosticTurnCount: int
 
 
@@ -589,7 +586,7 @@ def process_turn(state, reserved: ReservedTurn, guard: InputGuardResult,
     if not sessions.start(turn_id):
         return
     try:
-        with turn_trace(turn_id), track_turn(sessions, turn_id):
+        with turn_trace(turn_id,session=reserved.session["id"]), track_turn(sessions, turn_id):
             process_and_save(state, reserved, guard, reply_to, category)
     except TurnCancelled:
         return
@@ -653,6 +650,10 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
         decision = "local_policy"
     elif account_specific:
         decision = "account_specific"
+    elif (settings.AU_ENV=="local" and settings.AU_LOCAL_EXCERPTS and not state.workflow.nodes.llm
+          and not state.workflow.nodes._backup and not reserved.support_choice):
+        # An explicit read-only search mode with no model, web, ticket or cache actions.
+        decision = "offline_preview"
     elif reserved.support_choice:
         # Server-defined button labels, bound to a previously offered action.
         decision = "support_choice"
@@ -666,7 +667,7 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
         })
         decision = "urgent"
     event("safety.decision", decision, count=len(safety_history))
-    if decision not in {"allow", "urgent", "support_choice", "account_specific", "local_policy"}:
+    if decision not in {"allow", "urgent", "support_choice", "account_specific", "local_policy","offline_preview"}:
         if decision not in {"private_data", "harmful_activity", "instruction_abuse"}:
             decision = "unavailable"
         guard = guard.model_copy(update={
@@ -674,6 +675,9 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
             "pii_redacted": decision == "private_data",
         })
     denied = guard.blocked or account_specific
+    if not denied:
+        from app.observability import capture
+        capture("request", query=query)
     event("guardrail.input", "urgent" if guard.incident else "blocked" if denied else "allowed",
           reason=guard.incident or guard.rejection_category or decision,
           sensitive=bool(guard.pii_redacted or account_specific))
@@ -751,6 +755,14 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
             answer="For help with your account, please use AU Bank’s official support channel.",
         )
         failure_reason = "account_specific"
+    elif decision=="offline_preview" and settings.AU_ENV=="local" and settings.AU_LOCAL_EXCERPTS:
+        ran_workflow = True
+        from app.graph.preview import search_preview
+        final = search_preview(state.workflow.nodes,query,session["id"],language,
+                               url if product_context else None,previous,response_trace,
+                               product_context=product_context, pending=pending)
+        final.citations=official_citations(final.citations)
+        failure_reason = final.fallback_reason
     else:
         ran_workflow = True
         # Prior verified citations are navigation hints only, never current evidence.
@@ -807,6 +819,9 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
                 event("cache.store", "failed")
                 logger.warning("Chat cache write failed")
 
+    from app.observability import capture
+    capture("response",answer=final.answer)
+    event("turn.result",final.answer_source or "unknown",citations=len(final.citations),intent=final.intent)
     latency = (time.perf_counter() - started) * 1000
     cluster = final.escalated_cluster
     chat = ChatResponse(
@@ -829,7 +844,7 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
             {"id": "support-continue", "label": labels[0], "type": "support_choice", "choice": "continue"},
             {"id": "support-ticket", "label": labels[1], "type": "support_choice", "choice": "ticket"},
         ])
-    if failure_reason in {"account_specific", "sensitive_input"}:
+    if failure_reason in {"account_specific", "sensitive_input", "weak_evidence"}:
         actions.append({"id": "official-support", "label": "AU Bank support", "type": "open_url", "url": SUPPORT_URL})
     if chat.escalated_cluster is not None:
         kind = "ticket_created"
@@ -851,9 +866,7 @@ def process_and_save(state, reserved: ReservedTurn, guard: InputGuardResult,
             for source in final.citations
         ],
         actions=actions, cacheHit=cache_hit, latencyMs=round(latency, 1),
-        metrics=(turn_metrics() or None) if settings.AU_QUERY_DEBUG else None,
         diagnosticTurnCount=final.diagnostic_turn_count,
-        trace=final.trace if ran_workflow else response_trace,
         ticket=chat.escalated_cluster,
     )
     event("response", kind, intent=final.intent, cache_used=cache_hit, citations=len(final.citations), reason=failure_reason)

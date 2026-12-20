@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import median
 from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
@@ -30,6 +31,7 @@ class TelemetrySummary(BaseModel):
     web_fallback_rate_pct: float
     guardrail_blocks: int
     avg_latency_ms: float
+    median_latency_ms: float
     p95_latency_ms: float
     intent_breakdown: Dict[str, int]
     cache_stats: Dict[str, int]
@@ -102,6 +104,7 @@ class TelemetryStore:
                 web_fallback_rate_pct=0.0,
                 guardrail_blocks=0,
                 avg_latency_ms=0.0,
+                median_latency_ms=0.0,
                 p95_latency_ms=0.0,
                 intent_breakdown={},
                 cache_stats=cache_stats,
@@ -117,7 +120,8 @@ class TelemetryStore:
         for r in rows:
             intent_counts[r[0]] = intent_counts.get(r[0], 0) + 1
 
-        p95_idx = min(total - 1, int(0.95 * total))
+        # Nearest rank is one-based. With 20 samples the 19th is P95.
+        p95_idx = (95 * total - 1) // 100
         return TelemetrySummary(
             total_queries=total,
             cache_hit_rate_pct=round((cache_hits / total) * 100, 1),
@@ -126,6 +130,7 @@ class TelemetryStore:
             web_fallback_rate_pct=round((web_fallbacks / total) * 100, 1),
             guardrail_blocks=blocks,
             avg_latency_ms=round(sum(latencies) / total, 1),
+            median_latency_ms=round(median(latencies), 1),
             p95_latency_ms=round(latencies[p95_idx], 1),
             intent_breakdown=intent_counts,
             cache_stats=cache_stats,

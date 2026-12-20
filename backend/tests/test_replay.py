@@ -49,7 +49,9 @@ def test_current_graph_on_saved_passages():
     g._evidence_writer=g._claim_reviewer=object()
     g._last_provider=SimpleNamespace(get=lambda:"recorded")
     g._backup={}
-    with closing(sqlite3.connect(settings.PARENT_DB_PATH.resolve().as_uri()+"?mode=ro",uri=True)) as db:
+    # Historical V2 recordings reference the original V2 parent IDs.
+    replay_db = Path(os.getenv("AU_REPLAY_PARENT_DB") or settings.PARENT_DB_PATH)
+    with closing(sqlite3.connect(replay_db.resolve().as_uri()+"?mode=ro",uri=True)) as db:
         for row in rows:
             case=row["case"]
             graph=row["0"]["graph"]

@@ -39,7 +39,7 @@ class HybridSearcher:
         prefetch_limit: int,
         limit: int,
     ) -> list:
-        response = self.client.query_points(
+        response = measured("tool.qdrant_search", lambda: self.client.query_points(
             collection_name=self.collection_name,
             prefetch=[
                 models.Prefetch(
@@ -58,7 +58,7 @@ class HybridSearcher:
             query=models.FusionQuery(fusion=models.Fusion.RRF),
             limit=limit,
             with_payload=True,
-        )
+        ),scope="filtered" if qdrant_filter else "global",count=limit)
         diagnostic_search(self.client, self.collection_name, dense_vec, sparse_vec, qdrant_filter, prefetch_limit)
         return response.points
 
@@ -97,7 +97,7 @@ class HybridSearcher:
                 sparse_vec=sparse_vec,
                 qdrant_filter=page_filter,
                 prefetch_limit=max(10, settings.RRF_PREFETCH_LIMIT // 2),
-                limit=max(4, top_k // 2),
+                limit=max(4, min(top_k, settings.RRF_TOP_K) // 2),
             )
             for pt in page_hits:
                 payload = pt.payload or {}
@@ -168,7 +168,7 @@ class HybridSearcher:
         ranked = sorted(merged.values(), key=lambda c: c.rrf_score, reverse=True)
         if target_bases:
             # Protect a few scoped candidates before the expensive cross-encoder.
-            scoped = [c for c in ranked if c.base_url in target_bases][:max(1, top_k // 3)]
+            scoped = [c for c in ranked if c.base_url in target_bases][:max(1, min(top_k, settings.RRF_TOP_K) // 3)]
             reserved = {c.point_id for c in scoped}
             ranked = scoped + [c for c in ranked if c.point_id not in reserved]
         return ranked[:top_k]

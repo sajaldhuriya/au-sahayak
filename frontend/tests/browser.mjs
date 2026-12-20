@@ -73,12 +73,10 @@ try {
     await page.goto(base + '/digital-savings');
     await panel(page).getByText('AU Digital Savings Account', {exact: true}).first().waitFor();
     assert.equal(await page.evaluate(() => sessionStorage.getItem('au-sahayak-session')), sessionId);
-    await panel(page).getByRole('button', {name: 'Trace', exact: true}).click();
+    assert.equal(await panel(page).getByRole('button', {name: 'Trace', exact: true}).count(), 0);
     await say(page, 'What documents are required?');
-    const faqTrace = panel(page).locator('.exchange').last().locator('.trace');
-    await faqTrace.getByRole('button', {name: /Workflow trace/}).click();
-    await faqTrace.getByText('Hybrid Qdrant search', {exact: true}).waitFor();
-    await page.screenshot({path: destination + '/desktop-answer-trace.png', animations: 'disabled'});
+    assert.equal(await panel(page).locator('.trace').count(), 0);
+    await page.screenshot({path: destination + '/desktop-answer.png', animations: 'disabled'});
 
     const sources = panel(page).locator('.sources').first();
     const bubble = sources.locator('..');

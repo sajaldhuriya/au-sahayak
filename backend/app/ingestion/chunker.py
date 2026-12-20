@@ -143,6 +143,28 @@ class StructureChunker:
             self.tokenizer.no_truncation()
             self.tokenizer.no_padding()
 
+    @staticmethod
+    def boundary(text, limit):
+        # Keep complete rows, paragraphs and sentences together when possible.
+        if len(text) <= limit:
+            return len(text)
+        start = limit // 2
+        for pattern in (r"\n[ \t]*\n", r"\n", r"[.!?।](?=\s)", r"\s"):
+            matches = list(re.finditer(pattern, text[start:limit + 1]))
+            for match in reversed(matches):
+                if start + match.end() <= limit:
+                    return start + match.end()
+        return limit
+
+    def advance(self, text, end):
+        start = end - min(end // 5, self.chunk_overlap)
+        if settings.AU_SECTION_CHUNKING:
+            # Don't start the next window halfway through a number or word.
+            if start and not text[start - 1].isspace():
+                match = re.search(r"\s+", text[start:end])
+                start = start + match.end() if match else end
+        return text[start:].strip()
+
     def fit(self, header, piece):
         if self.tokenizer is None:
             yield piece
@@ -156,16 +178,16 @@ class StructureChunker:
             if end <= 0:
                 raise ValueError("Chunk header exceeds the encoder budget")
             boundary = max(piece.rfind("\n", end // 2, end), piece.rfind(" ", end // 2, end))
-            end = boundary if boundary > 0 else end
+            end = self.boundary(piece, end) if settings.AU_SECTION_CHUNKING else (boundary if boundary > 0 else end)
             while end and len(self.tokenizer.encode(header + "\n" + piece[:end]).ids) > self.token_limit:
                 end -= 1
             if not end:
                 raise ValueError("No text fits in the encoder budget")
             yield piece[:end].strip()
-            piece = piece[end - min(end // 5, self.chunk_overlap):].strip()
+            piece = self.advance(piece, end)
 
     def _init_parent_db(self) -> None:
-        with sqlite3.connect(self.parent_db_path) as conn:
+        with closing(sqlite3.connect(self.parent_db_path)) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS parent_chunks (
@@ -222,6 +244,16 @@ class StructureChunker:
                     chunks.append(current)
                 if len(sec) <= self.chunk_size:
                     current = sec
+                elif settings.AU_SECTION_CHUNKING:
+                    if self.chunk_size < 1 or self.chunk_overlap < 0:
+                        raise ValueError("Invalid section chunking settings")
+                    while sec:
+                        end = self.boundary(sec, self.chunk_size)
+                        chunks.append(sec[:end].strip())
+                        if end >= len(sec):
+                            break
+                        sec = self.advance(sec, end)
+                    current = ""
                 else:
                     start = 0
                     step = max(1, self.chunk_size - self.chunk_overlap)
@@ -310,7 +342,7 @@ class StructureChunker:
         return parents, children, record_point_map, dropped_stubs
 
     def sync_parent_db(self, parents: List[ParentChunk], record_ids_to_clear: List[str]) -> None:
-        with sqlite3.connect(self.parent_db_path) as conn:
+        with closing(sqlite3.connect(self.parent_db_path)) as conn, conn:
             if record_ids_to_clear:
                 conn.executemany(
                     "DELETE FROM parent_chunks WHERE record_id = ?",

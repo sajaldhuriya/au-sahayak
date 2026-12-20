@@ -149,10 +149,18 @@ export async function pollTurn(session: Session, turn: Turn, onUpdate: (turn: Tu
 
 export async function submitTurn(session: Session, pageKey: string, input: TurnInput, idempotencyKey: string,
                                  onUpdate: (turn: Turn) => void, replyToTurnId?: string, progress?: Progress) {
-  const {data, headers} = await request<Turn>(path(session.id) + '/turns', {
+  const send = () => request<Turn>(path(session.id) + '/turns', {
     method: 'POST',
     headers: {...jsonHeaders, 'Idempotency-Key': idempotencyKey, 'X-CSRF-Token': session.csrf},
     body: JSON.stringify({input, pageContext: {pageKey}, replyToTurnId}),
+  });
+  const {data, headers} = await send().catch(async (err: unknown) => {
+    // The admission middleware rejected this request before storing a turn.
+    // Retry once using the same idempotency key. Never retry actions or quotas.
+    if (input.type !== 'text' || !(err instanceof ChatApiError) || err.status !== 429 ||
+        err.code !== 'capacity_busy' || !(err.retryAfter > 0 && err.retryAfter <= 5)) throw err;
+    await new Promise(resolve => window.setTimeout(resolve, err.retryAfter * 1000));
+    return send();
   });
   if (headers.get('Location') !== turnPath(session.id, data.id)) throw new ChatApiError(502, 'invalid_turn');
   return pollTurn(session, data, onUpdate, retryDelay(headers), progress);

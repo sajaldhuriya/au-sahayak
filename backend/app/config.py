@@ -12,7 +12,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 SECRET_KEYS = (
     "ADMIN_SECRET_KEY", "QDRANT_API_KEY", "POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD",
-    "DEEPSEEK_API_KEY", "GROQ_API_KEY", "LOGFIRE_TOKEN",
+    "DEEPSEEK_API_KEY", "GROQ_API_KEY", "LOGFIRE_TOKEN","LANGFUSE_SECRET_KEY","AU_FLOW_TOKEN",
 )
 
 
@@ -118,33 +118,40 @@ class Settings(BaseSettings):
 
     PROJECT_ROOT: Path = _PROJECT_ROOT
     AU_QUERY_DEBUG: bool = False
+    LANGFUSE_BASE_URL: str = ""
+    LANGFUSE_PUBLIC_KEY: str = Field(default="",repr=False,exclude=True)
+    LANGFUSE_SECRET_KEY: str = Field(default="",repr=False,exclude=True)
+    AU_FLOW_TOKEN: str = Field(default="",repr=False,exclude=True)
+    AU_TRACE_EXCERPTS: bool = False
+    AU_LOCAL_EXCERPTS: bool = False
+    AU_SINGLE_PASS: bool = False
     AU_WEB_INTERACTIVE: bool = False
     ADMIN_SECRET_KEY: str = Field(default="", repr=False, exclude=True)
     AU_SCRAPER_PYTHON: Optional[str] = None
 
     # Data & SQLite paths
-    # Defaults match the V1 collection. V2 supplies its own paths in the root .env.
-    RAW_JSON_PATH: Path = _PROJECT_ROOT / "data" / "indexes" / "v1" / "raw" / "au_bank_rag_clean.json"
-    FALLBACK_JSON_PATH: Path = _PROJECT_ROOT / "data" / "au_bank_rag_clean.json"
+    # The V3 snapshot retains the v2_cpu directory layout inside its own root.
+    RAW_JSON_PATH: Path = _PROJECT_ROOT / "data/indexes/v2_cpu/raw/au_bank_rag_clean.json"
+    FALLBACK_JSON_PATH: Path = RAW_JSON_PATH
     SQLITE_DIR: Path = _PROJECT_ROOT / "data" / "sqlite"
-    STATE_DB_PATH: Path = SQLITE_DIR / "ingestion_state.db"
-    PARENT_DB_PATH: Path = SQLITE_DIR / "parent_chunks.db"
+    STATE_DB_PATH: Path = _PROJECT_ROOT / "data/indexes/v2_cpu/ingestion_state.db"
+    PARENT_DB_PATH: Path = _PROJECT_ROOT / "data/indexes/v2_cpu/parent_chunks.db"
     SUPPORT_DB_PATH: Path = SQLITE_DIR / "support_ops.db"
     SESSION_DB_PATH: Path = SQLITE_DIR / "chat_sessions.db"
-    CACHE_DB_PATH: Path = SQLITE_DIR / "semantic_cache.db"
+    CACHE_DB_PATH: Path = _PROJECT_ROOT / "data/indexes/v2_cpu/semantic_cache.db"
     TELEMETRY_DB_PATH: Path = SQLITE_DIR / "telemetry.db"
 
     # Same-origin widget entry points. Production origins must use HTTPS.
     FRONTEND_DOMAIN: str = ""
     CHAT_ALLOWED_ORIGINS: list[str] = [
-        "http://127.0.0.1:8001", "http://localhost:8001",
-        "http://127.0.0.1:5173", "http://localhost:5173",
+        "http://127.0.0.1:8003", "http://localhost:8003",
+        "http://127.0.0.1:5175", "http://localhost:5175",
     ]
 
     # Qdrant configuration
-    QDRANT_URL: str = "http://localhost:6333"
+    QDRANT_URL: str = "http://127.0.0.1:6339"
     QDRANT_API_KEY: Optional[str] = Field(default=None, repr=False, exclude=True)
-    QDRANT_COLLECTION: str = "au_bank_rag"
+    QDRANT_COLLECTION: str = "au_bank_rag_v3"
 
     # Local Hybrid Embedding models (FastEmbed)
     DENSE_MODEL_NAME: str = "BAAI/bge-base-en-v1.5"
@@ -152,6 +159,7 @@ class Settings(BaseSettings):
 
     # Chunking parameters
     CHILD_CHUNK_SIZE: int = 1000
+    AU_SECTION_CHUNKING: bool = False
     CHILD_CHUNK_OVERLAP: int = 150
     UPSERT_BATCH_SIZE: int = 64
 
@@ -190,13 +198,20 @@ PROJECT_ROOT = _PROJECT_ROOT
 
 
 def validate_production(cfg: Settings) -> None:
-    """Validate the V2 container contract before any services start."""
+    """Validate the V3 container contract before any services start."""
     if cfg.AU_ENV == "local":
         return
     errors = []
     if os.getenv("AU_TRACE_MODE", "off") not in {"off", "production"}:
         errors.append("AU_TRACE_MODE")
-    if os.getenv("AU_TRACE_EXPORT", "off") not in {"off", "logfire"}:
+    if cfg.QDRANT_COLLECTION not in {"au_bank_rag_v2", "au_bank_rag_v3"} or cfg.WEB_FALLBACK_ENABLED:
+        errors.append("Unsupported server retrieval profile")
+    if cfg.AU_LOCAL_EXCERPTS or cfg.AU_TRACE_EXCERPTS or cfg.AU_FLOW_TOKEN or cfg.AU_SINGLE_PASS:
+        errors.append("Local diagnostic options must be disabled")
+    if os.getenv("AU_TRACE_EXPORT")=="langfuse" and not (
+            _https_origin(cfg.LANGFUSE_BASE_URL) and cfg.LANGFUSE_PUBLIC_KEY and cfg.LANGFUSE_SECRET_KEY):
+        errors.append("Langfuse HTTPS origin and credentials")
+    if os.getenv("AU_TRACE_EXPORT", "off") not in {"off", "logfire","langfuse"}:
         errors.append("AU_TRACE_EXPORT")
     if cfg.OPERATIONAL_DB != "postgres":
         errors.append("OPERATIONAL_DB")
@@ -226,7 +241,7 @@ def validate_production(cfg: Settings) -> None:
     for key, expected in {
         "AU_QUERY_DEBUG": False, "AU_WEB_INTERACTIVE": False,
         "GROQ_FAILOVER_ENABLED": True, "ANSWER_CACHE_ENABLED": True,
-        "QDRANT_URL": "http://qdrant:6333", "QDRANT_COLLECTION": "au_bank_rag_v2",
+        "QDRANT_URL": "http://qdrant:6333",
         "LLM_MODEL_NAME": "openai/gpt-oss-120b",
         "DENSE_MODEL_NAME": "BAAI/bge-base-en-v1.5", "SPARSE_MODEL_NAME": "Qdrant/bm25",
     }.items():

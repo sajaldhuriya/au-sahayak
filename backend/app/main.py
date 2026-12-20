@@ -1,3 +1,5 @@
+import logging
+import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -58,6 +60,10 @@ async def lifespan(app: FastAPI):
         provider_budget.stop()
         if live_client is not None:
             live_client.close()
+        if os.getenv("AU_TRACE_EXPORT")=="langfuse":
+            from app.langfuse_export import flush
+            if not flush(timeout=8):
+                logging.getLogger(__name__).warning("Timed out draining observability queue")
 
 
 def _initialize_services(app: FastAPI, live_client):
@@ -165,7 +171,12 @@ async def health_check(request: Request, response: Response):
         response.headers["Retry-After"] = "15"
 
     ranker = getattr(getattr(nodes, "web_fallback", None), "ranker", None)
+    delivery=None
+    if os.getenv("AU_TRACE_EXPORT")=="langfuse":
+        from app.langfuse_export import status
+        delivery=status()
     return {
+        "trace_delivery": delivery,
         "sitemap_index": getattr(ranker, "status", "disabled"),
         "sitemap_pages": getattr(ranker, "count", 0),
         **report,

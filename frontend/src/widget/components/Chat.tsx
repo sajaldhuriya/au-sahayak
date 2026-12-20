@@ -1,8 +1,9 @@
 ﻿import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {FormEvent, KeyboardEvent as ReactKeyboardEvent} from 'react';
-import type {Citation, Language, PageContext, TraceStep} from '../session/types';
+import type {Citation, Language, PageContext} from '../session/types';
 import {officialUrl} from '../session/types';
-import {useChatSession} from '../session/useChatSession';
+import {useChatSession, speechLanguage} from '../session/useChatSession';
+import {useVoice} from '../voice/Voice';
 import {Icon} from './Icon';
 import {SafeMarkdown} from './SafeMarkdown';
 import {CitationDetails} from '../features/CitationDetails';
@@ -18,53 +19,6 @@ const liveStages: Record<string, string> = {
   committing: 'Finishing up…', verified: 'Showing verified answer…',
 };
 
-const stageLabels: Record<string, string> = {
-  request_policy: 'Request policy', cache: 'Semantic cache', input_guard: 'Input guard',
-  classify_turn: 'Intent routing', conversation: 'Conversation reply', hybrid_search: 'Hybrid Qdrant search',
-  rerank: 'Cross-encoder reranking', hydrate: 'SQLite source hydration', web_cache: 'Verified web cache', web_search: 'Web fallback',
-  retrieve_and_sanitize: 'Retrieval and sanitization', grounded_answer: 'Grounded answer',
-  no_evidence_triage: 'Evidence follow-up', diagnostic_question: 'Diagnostic question', escalate_ticket: 'Ticket clustering',
-};
-
-const outcomeLabels: Record<string, string> = {
-  challenge: 'AU website requires browser verification', timeout: 'AU website timed out',
-  browser_unavailable: 'Browser or sitemap unavailable', busy: 'Browser is busy',
-  no_candidates: 'No matching AU pages', http_error: 'AU page unavailable',
-  redirect: 'Redirect outside permitted pages', navigation: 'Could not open AU page',
-  empty: 'No readable page content',
-  groq: 'Groq', deepseek: 'DeepSeek', local_excerpt: 'Local excerpt', local_prompt: 'Local prompt', no_evidence: 'No verified evidence',
-  local_rules: 'Local routing', classifier_fallback: 'Local fallback routing',
-  official_catalog: 'Official AU sources',
-};
-
-function Trace({steps, metrics, visible}: {steps: TraceStep[]; metrics?: Record<string, number>; visible?: number}) {
-  const [expanded, setExpanded] = useState(false);
-  return <section className="trace">
-    <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>Workflow trace</button>
-    {expanded && metrics && <div>
-      <p><strong>Response timing</strong><br/>
-        {visible != null && <>First visible answer ≈ {visible.toLocaleString()} ms<br/></>}
-        Backend to answer {metrics.total_ms.toLocaleString()} ms<br/>
-        {metrics.first_token_ms != null && <>First provider token {metrics.first_token_ms} ms<br/></>}
-        Generation {metrics.generation_ms} ms · Review {metrics.review_ms} ms
-      </p>
-      <p><strong>{metrics.llm_calls} model calls</strong><br/>
-        {metrics.input_tokens.toLocaleString()} input · {metrics.output_tokens.toLocaleString()} output<br/>
-        {metrics.cached_tokens.toLocaleString()} cached input tokens
-        {metrics.missing_usage > 0 && <><br/>Partial usage · {metrics.missing_usage} unreported</>}
-      </p>
-    </div>}
-    {expanded && <ol>{steps.map((step, i) => <li key={i}><strong>{stageLabels[step.stage] ?? step.stage}</strong>
-      <span>{outcomeLabels[step.outcome] ?? step.outcome} · {step.elapsedMs} ms
-        {step.count == null ? '' : ' · ' + step.count + ' results'}</span>
-      {step.searchQuery && <span style={{overflowWrap: 'anywhere'}}>
-        <strong>{step.stage === 'retrieve_and_sanitize' ? 'Query sent to Qdrant'
-          : ['deepseek', 'groq'].includes(step.outcome) ? 'LLM rewrite' : 'Local search candidate'}</strong>
-        <br/><bdi>{step.searchQuery}</bdi>
-      </span>}</li>)}</ol>}
-  </section>;
-}
-
 const welcomeText = {
   en: 'Hello! How can I help?',
   hi: 'नमस्ते! मैं आपकी कैसे मदद कर सकता हूँ?',
@@ -72,11 +26,12 @@ const welcomeText = {
 };
 
 export function Chat({page, open, close, minimize, initialQuestion, launch, mobile}: Props) {
-  const {language, turns, pending, issue, send, changeLanguage, clear, stop, stopping, canStop, preview}
+  const {language, automatic, turns, pending, issue, send, changeLanguage, clear, stop, stopping, canStop, preview}
     = useChatSession(page.key, open);
   const [evidence, setEvidence] = useState<Citation>();
   const [message, setMessage] = useState('');
-  const [debug, setDebug] = useState(() => new URLSearchParams(window.location.search).get('debug') === '1');
+  const [spoken, setSpoken] = useState<Language>();
+  const detectedLabel = spoken && {hi: 'Hindi', en: 'English', hinglish: 'Hinglish'}[spoken];
   const [copied, setCopied] = useState('');
   const panelRef = useRef<HTMLElement>(null);
   const launcherRef = useRef<HTMLButtonElement>(null);
@@ -84,10 +39,15 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
   const sourceRef = useRef<HTMLHeadingElement>(null);
   const origin = useRef<{button: HTMLButtonElement; top: number} | null>(null);
   const latest = turns.at(-1);
+  const mode = automatic ? 'auto' : language;
+  const voice = useVoice(open, !!pending, latest, mode, (text, detected) => {
+    const next = speechLanguage(detected, text);
+    setSpoken(previous => previous && next && previous !== next ? 'hinglish' : next);
+    setMessage(previous => [previous.trimEnd(), text.trim()].filter(Boolean).join(' '));
+  });
   const phase = latest?.answer ? 'answer' : preview ? 'preview'
     : latest?.status === 'failed' ? 'failed' : latest?.question ? 'question' : 'waiting';
   const restoreFocus = useRef(false);
-
   useEffect(() => {
     if (open) {
       panelRef.current?.focus({preventScroll: true});
@@ -103,7 +63,7 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
     return () => window.removeEventListener('keydown', onEscape);
   }, [open, close]);
   useEffect(() => {
-    if (initialQuestion) setMessage(initialQuestion);
+    if (initialQuestion) { setMessage(initialQuestion); setSpoken(undefined); }
   }, [initialQuestion]);
   useLayoutEffect(() => {
     const body = logRef.current;
@@ -133,10 +93,12 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
 
   function onSubmit(event: FormEvent) {
     event.preventDefault();
-    if (message.trim() && !pending) {
+    if (message.trim() && !pending && !voice.busy && message.length <= 2000) {
       origin.current = null;
       setEvidence(undefined);
-      send(message.trim());
+      voice.submitting();
+      send(message.trim(), undefined, undefined, spoken);
+      setSpoken(undefined);
       setMessage('');
     }
   }
@@ -173,8 +135,12 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
         </div>
         <label className="language">
           <span className="sr-only">Conversation language</span>
-          <select value={language} disabled={!!pending} onChange={event => changeLanguage(event.target.value as Language)}>
-            <option value="hinglish">Hinglish</option><option value="en">English</option><option value="hi">हिन्दी</option>
+          <select value={mode} disabled={!!pending || voice.busy} onChange={event => {
+            voice.reset();
+            setSpoken(undefined);
+            changeLanguage(event.target.value as Language | 'auto');
+          }}>
+            <option value="auto">Auto</option><option value="hinglish">Hinglish</option><option value="en">English</option><option value="hi">हिन्दी</option>
           </select>
           <Icon name="DownWhite"/>
         </label>
@@ -182,9 +148,10 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
         <button className="icon-button close" aria-label="Close assistant" onClick={close}><Icon name="XWhite"/></button>
       </header>
       <div className="page-context"><Icon name="LinkPlum"/> <span>Current page</span> <strong>{page.label}</strong>
-        <button className="chat-tool" type="button" aria-pressed={debug} onClick={() => setDebug(value => !value)}>Trace</button>
         <button className="chat-tool" type="button" disabled={!!pending || !turns.length} onClick={() => {
           setEvidence(undefined);
+          voice.reset();
+          setSpoken(undefined);
           clear();
         }}>Clear</button>
       </div>
@@ -200,7 +167,7 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
             </section>
             <p className="prompt-label">Popular questions</p>
             <div className="prompts">{page.suggestions.map(prompt => <button type="button" key={prompt.label} disabled={!!pending}
-              onClick={() => send(prompt.question)}><Icon name={prompt.icon}/>{prompt.label}</button>)}</div>
+              onClick={() => { voice.submitting(); send(prompt.question); }}><Icon name={prompt.icon}/>{prompt.label}</button>)}</div>
             <a className="secure" href={page.supportUrl} target="_blank" rel="noopener noreferrer">
               <Icon name="ShieldMoss"/> Account-specific help <Icon name="DiagMoss"/>
             </a>
@@ -247,19 +214,16 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
                       <button type="button" className="chat-tool" onClick={() => {
                         void navigator.clipboard.writeText(answer.text).then(() => setCopied(turn.id), () => setCopied('failed'));
                       }}>{copied === turn.id ? 'Copied' : 'Copy'}</button>
+                      {voice.playback(turn.id, answer.text, answer.language)}
                       {copied === 'failed' && <span role="status">Copy unavailable</span>}
-                      {debug && <span>{answer.cacheHit ? 'Cache hit · ' : ''}{answer.latencyMs} ms</span>}
-                      {debug && <time dateTime={turn.createdAt}>{new Date(turn.createdAt).toLocaleTimeString()}</time>}
                     </div>
-                    {debug && (!!answer.trace?.length || answer.metrics) &&
-                      <Trace steps={answer.trace ?? []} metrics={answer.metrics} visible={turn.firstVisibleMs}/>}
                   </article>
                   {!!answer.actions?.length && <div className="answer-actions">
                     {answer.actions.map(action => {
                       if (action.type === 'support_choice') {
                         return turns.at(-1)?.id === turn.id && <button type="button" className="choice"
                           key={action.id} disabled={!!pending}
-                          onClick={() => send({type: 'support_choice', choice: action.choice}, undefined, turn.id)}>
+                          onClick={() => { voice.submitting(); send({type: 'support_choice', choice: action.choice}, undefined, turn.id); }}>
                           {action.label}
                         </button>;
                       }
@@ -282,15 +246,28 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
         </div>}
       </div>
       <footer className="chat-footer">
+        {voice.notice}
+        {automatic && detectedLabel && !voice.busy && !voice.notice &&
+          <div className="voice-note" role="status">Detected {detectedLabel}</div>}
+        {message.length > 2000 && <div role="alert" className="voice-note">Shorten your message to 2,000 characters.</div>}
         <form className="composer" onSubmit={onSubmit}>
+          {voice.controls}
+          {!voice.busy && <>
           <label className="sr-only" htmlFor="question">Ask a question</label>
           <input id="question" placeholder={turns.length ? 'Ask a follow-up…' : 'Type your question…'}
-            value={message} readOnly={!!pending} maxLength={2000} onChange={event => setMessage(event.target.value)}/>
-          <button type="submit" className="icon-button send" aria-label="Send question" disabled={!!pending || !message.trim()}>
+            value={message} readOnly={!!pending} maxLength={2000} onChange={event => {
+              voice.dismiss();
+              const value = event.target.value;
+              if (value.trim() !== message.trim()) setSpoken(undefined);
+              setMessage(value);
+            }}/>
+          {voice.mic}
+          <button type="submit" className="icon-button send" aria-label="Send question" disabled={!!pending || voice.busy || !message.trim() || message.length > 2000}>
             <Icon name="SendWhite"/>
           </button>
+          </>}
         </form>
-        <p><Icon name="LockSlate"/> Keep OTPs, PINs and account numbers private.</p>
+        <p><Icon name="LockSlate"/> Keep OTPs, PINs and account numbers private. {voice.toggle}</p>
       </footer>
     </aside>
   </>;

@@ -13,11 +13,11 @@ import httpx
 from ingestion import COLLECTION
 from metrics import contains, normalize, rank_scores, retrieval_summary, track
 
-ENDPOINT = "http://127.0.0.1:6337/collections/" + COLLECTION
+ENDPOINT = "http://127.0.0.1:6339/collections/" + COLLECTION
 
 
 def load_labels(directory, fingerprint, groups, evidence, args):
-    """Only use a full ingestion report from this workbook and V2 collection."""
+    """Only use a full ingestion report from this workbook and V3 collection."""
     labels = defaultdict(list)
     excluded = Counter()
     for cid, turns in groups.items():

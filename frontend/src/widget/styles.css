@@ -138,14 +138,7 @@ p, h1, h2, h3, dl, dd { margin: 0; }
 .table-scroll { overflow-x: auto; }
 .chat-markdown table { border-collapse: collapse; }
 .chat-markdown th, .chat-markdown td { border: 1px solid var(--edge); padding: 5px; text-align: start; }
-.why summary, .trace button { font-weight: 750; cursor: pointer; }
-.trace button { background: transparent; color: var(--plum); padding: 3px 0; text-align: start; }
-.trace button::before { content: "▸ "; }
-.trace button[aria-expanded="true"]::before { content: "▾ "; }
-.trace { padding: 8px; border-top: 1px solid var(--edge); font-size: 12px; }
-.trace ol { padding-inline-start: 21px; margin: 6px 0 0; }
-.trace li { margin: 3px 0; }
-.trace li span { display: block; color: var(--slate); }
+.why summary { font-weight: 750; cursor: pointer; }
 .source-document { margin-top: 8px; }
 .fee-variant { margin-top: 16px; display: grid; gap: 8px; justify-items: start; }
 .fee-variant select { padding: 8px; border: 1px solid var(--edge); border-radius: 8px; max-width: 100%; }
@@ -155,3 +148,19 @@ p, h1, h2, h3, dl, dd { margin: 0; }
   .identity strong { font-size: 15px; white-space: nowrap; }
   .page-context strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
+
+.chat .voice-mic, .voice-play { display:inline-flex; align-items:center; justify-content:center; color:var(--plum); background:transparent; }
+.chat .voice-mic { width:34px; height:36px; border-radius:12px; }
+.chat .voice-mic:hover, .voice-play:hover { background:#f2ebf7; }
+.voice-record:not([hidden]) { display:flex; align-items:center; flex:1; min-width:0; gap:6px; color:var(--plum); }
+.voice-record canvas { flex:1 1 0; min-width:0; width:0; height:32px; }
+.voice-record[data-paused=true] canvas { opacity:.38; }
+.record-time { min-width:32px; font-size:12px; font-weight:700; font-variant-numeric:tabular-nums; }
+.voice-record .record-key { flex:none; display:grid; place-items:center; width:36px; height:36px; border-radius:50%; color:var(--plum); background:#efe7f5; }
+.voice-record .discard { background:transparent; }
+.voice-record .record-key:hover { background:#e5d6ef; }
+.voice-record .voice-stop { background:var(--plum); color:white; }
+.voice-record .voice-stop:hover { background:var(--deep); }
+.voice-note { font-size:12px; line-height:1.45; color:var(--slate); }
+.voice-note { padding:0 6px 5px; }
+.chat-footer .voice-auto { margin-left:auto; white-space:nowrap; font-size:10px; }

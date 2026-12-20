@@ -14,16 +14,54 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     networks:
+      speech:
       edge:
         ipv4_address: 192.168.245.2
     depends_on:
       backend:
         condition: service_healthy
 
+  voice:
+    build: ./voice
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    networks: [speech]
+    mem_limit: 2g
+    cpus: 1.5
+    pids_limit: 128
+    environment:
+      VOICE_ORIGIN: "https://${FRONTEND_DOMAIN:?required}"
+    volumes:
+      - type: bind
+        source: ./data/voice_models
+        target: /app/data/voice_models
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "3"}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request as u; d=json.load(u.urlopen('http://127.0.0.1:8014/voice/health',timeout=4)); assert d['stt'] and {'en','hi'} <= set(d['voices'])"]
+      interval: 20s
+      timeout: 6s
+      start_period: 90s
+      retries: 4
+
   backend:
     build:
       context: .
       dockerfile: backend/Dockerfile
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "4"
     restart: unless-stopped
     stop_grace_period: 45s
     networks: [edge, storage]
@@ -78,6 +116,9 @@ services:
       POSTGRES_PORT: "${POSTGRES_PORT:?required}"
       POSTGRES_DB: "${POSTGRES_DB:?required}"
       AU_TRACE_MODE: "${AU_TRACE_MODE:?required}"
+      LANGFUSE_BASE_URL: "${LANGFUSE_BASE_URL:-}"
+      LANGFUSE_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:-}"
+      LANGFUSE_SECRET_KEY: "${LANGFUSE_SECRET_KEY:-}"
       AU_TRACE_EXPORT: "${AU_TRACE_EXPORT:?required}"
       LOGFIRE_TOKEN: "${LOGFIRE_TOKEN:-}"
     depends_on:
@@ -94,7 +135,7 @@ services:
       retries: 4
 
   qdrant:
-    image: qdrant/qdrant@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649
+    image: qdrant/qdrant:v1.20.3
     restart: unless-stopped
     networks: [storage]
     environment:
@@ -161,6 +202,8 @@ services:
       retries: 6
 
 networks:
+  speech:
+    internal: true
   edge:
     ipam:
       config:

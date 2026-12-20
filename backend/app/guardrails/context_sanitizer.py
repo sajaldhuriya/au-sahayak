@@ -147,6 +147,70 @@ def table_context(text: str, query: str, limit: int = 5200) -> str:
     return "\n\n".join(rows[i][1] for i in sorted(picks))
 
 
+def focused_blocks(text, query, limit=1700):
+    """Second pass over intact FAQ units and numbered notes before truncation."""
+    from app.retrieval.calibration import terms
+    from app.retrieval.query_plan import expand
+
+    def words(value):
+        return {w[:-1] if w.endswith("s") and len(w) > 4 else w for w in terms(expand(value))}
+
+    focus = words(query)
+    if len(focus) < 2:
+        return ""
+    chunks = re.split(r"(?m)(?=^#{1,5} )", PAGE_LABEL_RE.sub("", text))
+    candidates = []
+    for chunk in chunks:
+        heading, _, rest = chunk.strip().partition("\n")
+        if heading.startswith("#") and rest and len(chunk) <= limit:
+            candidates.append((heading, chunk.strip()))
+        elif len(chunk) > limit:
+            for row in re.split(r"\n(?=\s*(?:\d+[.)] |[*•] |Note\b))|\n\n", chunk):
+                if 35 < len(row) < limit - 150:
+                    prefix = heading + "\n" if heading.startswith("#") and len(heading)<145 and heading not in row else ""
+                    candidates.append((prefix, prefix + row.strip()))
+    if not candidates:
+        return ""
+    matches = [(words(h), words(b) & focus, b) for h,b in candidates]
+    counts = Counter(term for _, shared, _ in matches for term in shared)
+    def score(item):
+        header, shared, block = item
+        weight = sum((1.6 if w in header else 1) / counts[w]**.5 for w in shared)
+        if ({"recurring", "fixed"} & header) - focus and {"recurring", "fixed"} & focus:
+            weight *= .25
+        if ({"whatsapp", "netbanking", "business", "nri"} & header) - focus:
+            weight *= .55
+        return weight
+    picks = []
+    for _, shared, block in sorted(matches, key=score, reverse=True):
+        if len(shared) >= 2 and len(block) <= limit and block not in picks:
+            picks.append(block)
+            limit -= len(block) + 2
+            if len(picks) == 3:
+                break
+    return "\n\n".join(picks)
+
+
+def _evidence_windows(parent, query):
+    """Protect two matching blocks before the larger parent is compressed."""
+    windows = []
+    for raw in (parent.supporting_children or [parent.matched_child_text])[:2]:
+        text = PAGE_LABEL_RE.sub("", raw).strip()
+        if len(text) > 1350:
+            text = select_relevant_sections(text, query, limit=1350)
+        text = clean_context_text(text, max_chars=1350)
+        if text and not any(text in existing for existing in windows):
+            windows.append(text)
+    if len(parent.full_text) > 2200 and query:
+        focused = focused_blocks(parent.full_text, query)
+        for block in focused.split("\n\n"):
+            if block and not any(block in existing for existing in windows):
+                safe = clean_context_text(block, max_chars=1700)
+                if safe:
+                    windows.append(safe)
+    return "\n\n".join(windows)
+
+
 def sanitize_retrieved_parents(parents: List[HydratedParent], query: str = "") -> List[HydratedParent]:
     sanitized: List[HydratedParent] = []
     for p in parents:
@@ -160,10 +224,13 @@ def sanitize_retrieved_parents(parents: List[HydratedParent], query: str = "") -
             body = select_relevant_sections(source, query, limit=5200)
         else:
             body = select_relevant_sections(source, query)
+        excerpt = ("" if structured else clean_context_text(p.matched_child_text, max_chars=800)
+                   if pdf else _evidence_windows(p, query))
         copy_item = p.model_copy(
             update={
                 "full_text": clean_context_text(body, max_chars=5200 if pdf else 2200),
-                "matched_child_text": "" if structured else clean_context_text(p.matched_child_text, max_chars=800),
+                "matched_child_text": excerpt,
+                "supporting_children": [],
             }
         )
         sanitized.append(copy_item)

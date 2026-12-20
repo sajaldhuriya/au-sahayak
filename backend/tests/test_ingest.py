@@ -16,6 +16,8 @@ def check_pdf(tmp_path):
     path = Path(__file__).resolve().parents[2]/"data/indexes/v2_cpu/build_inputs/snapshots"
     fixture = next(path.glob("db7262f12978791d82*.pdf"), None)
     if not fixture:
+        fixture = next((path.parents[1]/"raw/pdf_cache/discovered").glob("db7262f12978791d82*.pdf"), None)
+    if not fixture:
         pytest.skip("snapshot not available")
     with pymupdf.open(fixture) as pdf:
         page=pdf[1]

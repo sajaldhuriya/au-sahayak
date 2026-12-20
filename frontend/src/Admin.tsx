@@ -124,6 +124,7 @@ type Board = {
     cache_hit_rate_pct: number;
     guardrail_blocks: number;
     web_fallback_rate_pct: number;
+    median_latency_ms: number;
     p95_latency_ms: number;
     intent_breakdown: Record<string, number>;
   };
@@ -787,7 +788,8 @@ export function Admin() {
                       ['Cache hits', m.cache_hit_rate_pct + '%'],
                       ['Web fallback', m.web_fallback_rate_pct + '%'],
                       ['Guardrail blocks', fmt(m.guardrail_blocks)],
-                      ['P95 latency', (m.p95_latency_ms / 1000).toFixed(2) + ' s'],
+                      ['Median latency', m.total_queries && m.median_latency_ms != null ? (m.median_latency_ms / 1000).toFixed(2) + ' s' : '—'],
+                      ['P95 latency', m.total_queries ? (m.p95_latency_ms / 1000).toFixed(2) + ' s' : '—'],
                     ].map(([title, value]) => (
                       <div key={title}>
                         <small>{title}</small>
@@ -795,6 +797,12 @@ export function Admin() {
                       </div>
                     ))}
                   </div>
+                  <p className="ab-latency-note">
+                    {m.total_queries
+                      ? <>Based on all {fmt(m.total_queries)} recorded chat requests. 95% took at most the P95 time.
+                        {m.total_queries < 20 && ' With fewer than 20 requests, P95 is the slowest response.'}</>
+                      : 'Latency will appear after the first chat request.'}
+                  </p>
                 </section>
               )}
             </div>

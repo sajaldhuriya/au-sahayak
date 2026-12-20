@@ -20,7 +20,7 @@ DATA = Path(__file__).resolve().parents[2] / "data"
 EVAL = DATA / "evaluation"
 RAW = DATA / "indexes/v2_cpu/raw"
 BOOK = EVAL / "AU_V2.xlsx"
-ORIGIN = "http://127.0.0.1:8001"
+ORIGIN = "http://127.0.0.1:8003"
 API = "/v1/chat/sessions"
 
 
@@ -202,7 +202,7 @@ def run(chosen, fingerprint, label):
     options = dict(base_url=ORIGIN, headers={"Origin": ORIGIN}, trust_env=False, timeout=30)
     with httpx.Client(**options) as client:
         health = client.get("/health").raise_for_status().json()
-        require(health.get("collection") == "au_bank_rag_v2" and health.get("qdrant_available"), "V2 unavailable")
+        require(health.get("collection") == "au_bank_rag_v3" and health.get("qdrant_available"), "V2 unavailable")
     out = EVAL / (datetime.now(timezone.utc).strftime("review_%Y%m%dT%H%M%SZ") + ".csv")
     print(out)
     columns = ("case_id turn batch language page message action required forbidden urls risk family "
@@ -281,7 +281,7 @@ def main():
     parser.add_argument("--case", help="Single case ID within batch")
     parser.add_argument("--label", help="Record revision, model, prompts, index, web and cache settings")
     parser.add_argument("--results", type=Path)
-    parser.add_argument("--index", action="store_true", help="Check actual local V2 Qdrant payloads")
+    parser.add_argument("--index", action="store_true", help="Check actual local V3 Qdrant payloads")
     parser.add_argument("--approved-only", action="store_true", help="Exclude draft evidence from ingestion")
     parser.add_argument("--langfuse", action="store_true", help="Export numeric experiment results")
     parser.add_argument("--include-pending", action="store_true", help="Allow generation or live evaluation on pending synthetic questions")

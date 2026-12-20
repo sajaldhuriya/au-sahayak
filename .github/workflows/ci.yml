@@ -1,4 +1,4 @@
-name: V2 checks and controlled deployment
+name: V3 checks and controlled deployment
 on:
   pull_request:
     branches: [main]
@@ -48,6 +48,8 @@ jobs:
         run: |
           sed -E 's/^([A-Z0-9_]+)=$/\1=ci-placeholder/' .env.production.example > "$RUNNER_TEMP/ci.env"
           docker compose --env-file "$RUNNER_TEMP/ci.env" -f compose.production.yaml config --quiet
+      - name: Build speech worker without private weights
+        run: docker build -t "au-voice-ci:$GITHUB_SHA" voice
       - name: Build backend with bundled models
         run: docker build -f backend/Dockerfile -t "au-sahayak-ci:$GITHUB_SHA" .
       - name: Test packaged backend and PDF handling without network
@@ -101,6 +103,6 @@ jobs:
           git merge --ff-only "$2"
           test "$(git rev-parse HEAD)" = "$2"
           for action in check build start health; do
-            backend/.venv/bin/python scripts/deploy.py "$1" "$action"
+            backend/.venv/bin/python scripts/deploy.py "$1" "$action" --ssm
           done
           REMOTE

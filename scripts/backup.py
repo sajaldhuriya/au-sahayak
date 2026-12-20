@@ -1,4 +1,4 @@
-"""Create or recheck a private V2 recovery set. No in-place restore commands."""
+"""Create or recheck a private V3 recovery set. No in-place restore commands."""
 import argparse
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -19,7 +19,7 @@ from verify_snapshot import COLLECTION, CONTAINER, SOURCE, docker, fingerprint, 
 sys.path.insert(0, str(ROOT / "backend"))
 from app.config import settings
 
-HOME = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AU-Sahayak/backups/v2"
+HOME = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AU-Sahayak/backups/v3"
 STORES = ("PARENT_DB_PATH", "STATE_DB_PATH", "CACHE_DB_PATH", "SESSION_DB_PATH",
           "SUPPORT_DB_PATH", "TELEMETRY_DB_PATH")
 
@@ -32,10 +32,10 @@ def require(condition, message):
 def files():
     require(settings.AU_ENV == "local" and settings.OPERATIONAL_DB == "sqlite"
             and settings.QDRANT_COLLECTION == COLLECTION and settings.QDRANT_URL.rstrip("/") == SOURCE,
-            "Expected the local SQLite V2 profile")
+            "Expected the local SQLite V3 profile")
     stores = [getattr(settings, k) for k in STORES] + [settings.SQLITE_DIR / "provider_usage.db"]
     require(stores[:3] == [DATA / n for n in ("parent_chunks.db", "ingestion_state.db", "semantic_cache.db")]
-            and settings.RAW_JSON_PATH.parent == DATA / "raw", "Unexpected V2 paths")
+            and settings.RAW_JSON_PATH.parent == DATA / "raw", "Unexpected V3 paths")
     status = DATA / "refresh_status.json"
     require(json.loads(status.read_text(encoding="utf8"))["status"] != "running"
             and not settings.STATE_DB_PATH.with_suffix(".publication.json").exists(),
@@ -137,7 +137,7 @@ def verify(folder, manifest):
                  "-e","QDRANT__TELEMETRY_DISABLED=true",manifest["image"])
     try:
         addr = docker("port", cid, "6333/tcp")
-        require(addr.startswith("127.0.0.1:") and not addr.endswith(":6337"), "Unexpected port")
+        require(addr.startswith("127.0.0.1:") and not addr.endswith(":6339"), "Unexpected port")
         with httpx.Client(base_url="http://"+addr, timeout=300, trust_env=False) as dest:
             restore_empty(dest, folder/"vectors.snapshot", manifest["checksums"]["vectors.snapshot"])
             require(list(info(dest)) == manifest["schema"], "Vector schema mismatch")

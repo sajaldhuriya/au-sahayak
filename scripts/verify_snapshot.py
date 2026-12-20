@@ -1,4 +1,4 @@
-"""Create a native local V2 snapshot and prove it restores into a disposable Qdrant."""
+"""Create a native local V3 snapshot and prove it restores into a disposable Qdrant."""
 import hashlib
 import json
 import os
@@ -9,10 +9,10 @@ from urllib.parse import quote
 
 import httpx
 
-COLLECTION = "au_bank_rag_v2"
+COLLECTION = "au_bank_rag_v3"
 BASE = "/collections/" + COLLECTION
-SOURCE = "http://127.0.0.1:6337"
-CONTAINER = "au-sahayak-qdrant-v2"
+SOURCE = "http://127.0.0.1:6339"
+CONTAINER = "au-sahayak-qdrant-v3"
 
 
 def docker(*args):
@@ -31,7 +31,7 @@ def info(client):
     data = result(client.get(BASE))
     count = result(client.post(BASE + "/points/count", json={"exact": True}))["count"]
     if not count or data["status"] != "green":
-        raise RuntimeError("Expected a healthy, nonempty V2 collection")
+        raise RuntimeError("Expected a healthy, nonempty V3 collection")
     return count, data["config"]["params"], data["payload_schema"]
 
 
@@ -127,7 +127,7 @@ def verify(source, dest, file, checksum, expected):
 
 
 def main():
-    directory = Path(os.environ["LOCALAPPDATA"]) / "AU-Sahayak" / "backups" / "v2"
+    directory = Path(os.environ["LOCALAPPDATA"]) / "AU-Sahayak" / "backups" / "v3"
     directory.mkdir(parents=True, exist_ok=True)
     image = docker("inspect", "--format", "{{.Image}}", CONTAINER)
     with httpx.Client(base_url=SOURCE, timeout=300, trust_env=False) as source:

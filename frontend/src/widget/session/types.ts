@@ -3,8 +3,8 @@ export type SupportChoice = 'continue' | 'ticket';
 export type TurnInput = {type: 'text'; text: string} | {type: 'support_choice'; choice: SupportChoice};
 export type Citation = {id: string; title: string; sourceUrl: string; locator: string;
   excerpt?: string; pageMatch?: boolean; documents?: {url: string; label?: string; title?: string}[]};
-export type TraceStep = {stage: string; elapsedMs: number; outcome: string; count?: number | null; searchQuery?: string | null};
 export type Answer = {
+  language?: Language;
   kind: 'conversation' | 'cited_answer' | 'clarification' | 'safe_fallback' | 'ticket_created';
   text: string;
   whyThisAnswer: {pageKey: string; pageLabel: string; intent: string; previousTurnId?: string};
@@ -12,10 +12,8 @@ export type Answer = {
   actions?: ({id: string; label: string; type: 'open_url'; url: string} |
     {id: string; label: string; type: 'support_choice'; choice: SupportChoice})[];
   fallbackReason?: string;
-  trace?: TraceStep[];
   cacheHit: boolean;
   latencyMs: number;
-  metrics?: Record<string, number>;
   diagnosticTurnCount: number;
   ticket?: {cluster_id: string; status: string};
 };

@@ -5,6 +5,10 @@ Parameters:
     Type: String
     AllowedValues: [staging, production]
     Default: staging
+  ParameterNamespace:
+    Type: String
+    AllowedValues: [au-sahayak, au-sahayak-v3]
+    Default: au-sahayak
   Owner:
     Type: String
     MinLength: 1
@@ -41,7 +45,7 @@ Resources:
               - Effect: Allow
                 Action: ssm:GetParameters
                 Resource:
-                  Fn::Sub: 'arn:${AWS::Partition}:ssm:ap-south-1:${AWS::AccountId}:parameter/au-sahayak/${Environment}/*'
+                  Fn::Sub: 'arn:${AWS::Partition}:ssm:ap-south-1:${AWS::AccountId}:parameter/${ParameterNamespace}/${Environment}/*'
   HostProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:

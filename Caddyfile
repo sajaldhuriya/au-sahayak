@@ -5,6 +5,18 @@
 		Cache-Control "no-store"
 		-Server
 	}
+    @speech path /voice/health /voice/stream /voice/transcribe /voice/synthesize
+    handle @speech {
+        request_body {
+            max_size 960000
+        }
+        reverse_proxy voice:8014 {
+            header_up Host 127.0.0.1
+            header_up X-Voice-Client {remote_host}
+            header_up -Cookie
+            header_up -Authorization
+        }
+    }
 	@api path /v1/chat/sessions /v1/chat/sessions/* /api/admin/*
 	handle @api {
 		reverse_proxy backend:8000 {

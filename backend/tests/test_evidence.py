@@ -96,7 +96,10 @@ def test_latin_merge(monkeypatch):
     from app.retrieval.parent_expander import AUBankRetriever, settings
     r=AUBankRetriever.__new__(AUBankRetriever)
     def search(query,**kw):
-        return [NS(point_id=query+str(i),parent_id=str(i)) for i in range(12)]
+        from app.schemas import RetrievedChild
+        return [RetrievedChild(point_id=query+str(i),parent_id=str(i),record_id=str(i),
+            chunk_index=i,url="https://www.au.bank.in/",base_url="https://www.au.bank.in/",
+            category="general",sub_topic="",title=query,text=query) for i in range(12)]
     r.searcher=NS(search=search)
     seen=[]
     r.reranker=NS(enabled=True,rerank=lambda q,rows:seen.extend(rows) or rows)
@@ -104,4 +107,8 @@ def test_latin_merge(monkeypatch):
                   matching_product_listings=lambda q:[])
     monkeypatch.setattr(settings,"RRF_TOP_K",12)
     r.retrieve("rewrite",original_query="raw")
-    assert len(seen)==12 and seen[1].point_id=="raw0"
+    assert 12 <= len(seen) <= 16 and seen[0].point_id=="rewrite0"
+    assert "raw0" in {child.point_id for child in seen}
+    assert len({child.point_id for child in seen})==len(seen)
+    # Only additional parents may consume the ambiguity reserve.
+    assert len({c.parent_id for c in seen})-len({c.parent_id for c in seen[:12]})==len(seen)-12

@@ -74,6 +74,7 @@ class IngestionStats(BaseModel):
     stale_points_deleted: int
 
 class RetrievedChild(BaseModel):
+    variant_agreement: bool = Field(default=False, exclude=True)
     point_id: str
     parent_id: str
     record_id: str
@@ -91,6 +92,8 @@ class RetrievedChild(BaseModel):
 
 
 class HydratedParent(BaseModel):
+    supporting_children: list[str] = Field(default_factory=list, exclude=True)
+    variant_agreement: bool = Field(default=False, exclude=True)
     hybrid_rank: Optional[int] = Field(default=None, ge=1, exclude=True)
     parent_id: str
     record_id: str
@@ -114,6 +117,9 @@ class RetrievalTimings(BaseModel):
 
 
 class RetrievalResponse(BaseModel):
+    retry_query: str = ""
+    used_alternate: bool = False
+    linked_turn: bool = False
     query: str
     current_url: Optional[str] = None
     results: List[HydratedParent] = Field(default_factory=list)
