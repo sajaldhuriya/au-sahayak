@@ -23,6 +23,22 @@
 .site-skip { position: fixed; top: 10px; left: 10px; z-index: 6; padding: 10px 15px; background: white; transform: translateY(-150%); }
 .site-skip:focus { transform: none; }
 
+.site-demo-notice {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 2px 14px;
+  padding: 9px 4%;
+  background: #fff1e7;
+  color: var(--site-ink);
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.site-demo-notice strong { color: var(--site-orange-ink); }
 .site-header { background: white; }
 .site-utility { color: white; background: var(--site-ink); font-size: 12px; font-weight: 500; }
 .site-utility-inner, .site-segments, .site-utility-links { display: flex; align-items: center; }
@@ -32,9 +48,9 @@
 .site-utility-links { gap: 21px; }
 .site-utility a:hover { text-decoration: underline; }
 .site-utility a:focus-visible { outline-color: var(--site-orange); }
-.site-header-inner { display: flex; align-items: center; min-height: 72px; gap: clamp(35px, 5.6vw, 77px); padding-right: 40px; }
-.site-brand { display: inline-flex; align-items: center; flex-shrink: 0; gap: 9px; color: var(--site-plum); font-size: 10px; font-weight: 750; line-height: 12px; letter-spacing: .9px; }
-.site-brand-mark { display: grid; place-items: center; width: 47px; height: 37px; color: white; background: var(--site-orange-ink); border-radius: 8px; font: 800 22px "Manrope Variable", sans-serif; letter-spacing: -1.8px; }
+.site-header-inner { display: flex; align-items: center; min-height: 72px; gap: clamp(16px, 2.4vw, 36px); }
+.site-brand { display: inline-flex; align-items: center; flex-shrink: 0; gap: 8px; color: var(--site-plum); font-size: 18px; font-weight: 750; }
+.site-brand-mark { padding: 4px 7px; background: #fff1e7; color: var(--site-orange-ink); border-radius: 6px; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
 .site-nav, .site-header-actions { display: flex; align-items: center; }
 .site-nav { gap: clamp(14px, 2vw, 27px); }
 .site-dropdown { position: relative; }
@@ -127,7 +143,7 @@
 .site-footer strong::before { width: 6px; height: 6px; border-radius: 50%; background: var(--site-orange); content: ''; }
 .site-footer .site-official-link { min-height: 30px; font-size: 11px; }
 
-@media (max-width: 980px) {
+@media (max-width: 1050px) {
   .site-wrap { width: calc(100% - 40px); }
   .site-utility, .site-header-actions, .site-nav > .site-dropdown { display: none; }
   .site-header-inner { display: grid; grid-template-columns: 1fr auto; min-height: 74px; gap: 0 12px; padding-right: 0; }
@@ -140,6 +156,8 @@
 }
 
 @media (max-width: 700px) {
+  .site-demo-notice { position: static; font-size: 12px; }
+  .site-mobile-links .site-official-link { grid-column: 1 / -1; }
   .site-home-hero { display: flex; flex-direction: column; margin-top: 15px; min-height: 0; border-radius: 24px; }
   .site-home-copy { padding: 18px 20px 23px; order: 2; }
   .site-home-copy::before, .site-home-copy .site-hero-category span, .site-hero-summary, .hero-fees-link { display: none; }

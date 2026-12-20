@@ -10,7 +10,7 @@ import './styles/host.css';
 
 const page = loadPage(window.location.pathname.replace(/\/+$/, '') || '/');
 const narrowScreen = window.matchMedia('(max-width: 600px)');
-if (page && page.key !== 'home') document.title = `${page.label} · AU Sahayak`;
+if (page && page.key !== 'home') document.title = `${page.label} · AU Sahayak Demo`;
 
 function Demo() {
   const [open, setOpen] = useState(() => sessionStorage.getItem('au-assistant-open') === '1');

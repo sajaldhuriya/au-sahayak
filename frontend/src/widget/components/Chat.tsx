@@ -131,7 +131,7 @@ export function Chat({page, open, close, minimize, initialQuestion, launch, mobi
       <header className="chat-header">
         <div className="identity">
           <span className="avatar"><Icon name="SparkOrangeInk"/></span>
-          <div><strong>AU सहायक</strong><small>AU Bank assistant</small></div>
+          <div><strong>AU सहायक</strong><small>Hackathon demo</small></div>
         </div>
         <label className="language">
           <span className="sr-only">Conversation language</span>

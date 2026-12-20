@@ -1,7 +1,7 @@
 import {useRef, useState} from 'react';
 import type {KeyboardEvent} from 'react';
 import type {DemoPage} from '../../demo';
-import {bankLinks, Icon} from './Links';
+import {bankLinks, Icon, OfficialLink} from './Links';
 
 const bankMenus = [
   {label: 'Deposits', links: [
@@ -55,15 +55,14 @@ export function SiteHeader({page}: {page: DemoPage}) {
     </div>
     <div className="site-wrap site-header-inner">
       <a className="site-brand" href="/" aria-label="AU Sahayak prototype home">
-        <span className="site-brand-mark" aria-hidden="true">AU</span>
-        <span aria-hidden="true">SMALL FINANCE<br/>BANK</span>
+        AU Sahayak <span className="site-brand-mark">Demo</span>
       </a>
       <button ref={menuButton} type="button" className="site-menu" aria-label="Toggle site navigation"
         aria-expanded={menu} aria-controls="site-nav" onClick={() => setMenu(!menu)}>
         <Icon name="MenuPlum"/>
       </button>
       <nav className={menu ? 'site-nav is-open' : 'site-nav'} id="site-nav" aria-label="Site navigation">
-        <div className="site-mobile-links">{navigationLinks}</div>
+        <div className="site-mobile-links">{navigationLinks}<OfficialLink href="https://www.au.bank.in/">Official AU Bank site</OfficialLink></div>
         <details className="site-dropdown" name="site-header-popover" onKeyDown={closeDropdown}>
           <summary className="site-nav-trigger">Accounts <Icon name="DownSlate"/></summary>
           <div className="site-dropdown-panel">{navigationLinks}</div>
@@ -87,7 +86,7 @@ export function SiteHeader({page}: {page: DemoPage}) {
             {!searchResults.length && <p role="status">No demo pages match.</p>}
           </div>
         </details>
-        <a className="site-button site-login" href={bankLinks.netBanking}>Login</a>
+        <OfficialLink href="https://www.au.bank.in/">Official AU Bank site</OfficialLink>
       </div>
     </div>
   </header>;
